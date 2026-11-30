@@ -261,6 +261,20 @@ def _surface(gu, gv, heights, frame, h, lift):
     return fit.Surface()
 
 
+def _outward(solid):
+    """A solid with its faces turned outward: a prism swept from a face can
+    come out inside out, and then holds everything but itself."""
+    from OCP.BRepLib import BRepLib
+    from OCP.TopoDS import TopoDS
+    from . import occ
+    exp = occ.TopExp_Explorer(solid, occ.SOLID)
+    if not exp.More():
+        return solid
+    s = TopoDS.Solid_s(exp.Current())
+    BRepLib.OrientClosedSolid_s(s)
+    return s
+
+
 def trimmed_fillet(shape, edges, radius, step=None):
     """`shape` with `edges` filleted at `radius`, trimmed wherever the
     rolling ball cannot fit. See the module's docstring for where it
@@ -283,7 +297,8 @@ def trimmed_fillet(shape, edges, radius, step=None):
     surface = _surface(gu, gv, heights, frame, h, lift)
     face = BRepBuilderAPI_MakeFace(surface, 1e-6).Face()
     tall = 4 * radius + float(np.ptp(np.asarray(bbox(shape)), axis=0).max())
-    cutter = BRepPrimAPI_MakePrism(face, gp_Vec(*map(float, n * tall))).Shape()
+    cutter = _outward(BRepPrimAPI_MakePrism(
+        face, gp_Vec(*map(float, n * tall))).Shape())
     # only over the top itself, a little wider, and from a radius below it
     from OCP.BRepTools import BRepTools
     from . import occ
@@ -299,8 +314,8 @@ def trimmed_fillet(shape, edges, radius, step=None):
         raise GeometryError("the top's outline could not be widened")
     base = BRepBuilderAPI_MakeFace(wires[0], True).Face()
     base = translate(base, tuple(map(float, -(radius * 1.5) * n)))
-    reach = BRepPrimAPI_MakePrism(
-        base, gp_Vec(*map(float, n * (radius * 1.5 + tall)))).Shape()
+    reach = _outward(BRepPrimAPI_MakePrism(
+        base, gp_Vec(*map(float, n * (radius * 1.5 + tall)))).Shape())
     first = cutter
     cutter = boolean_intersection(cutter, reach)
     out = boolean_difference(shape, cutter)
