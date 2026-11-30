@@ -33,6 +33,7 @@ from .geometry import GeometryError
 
 _SQUARE = 1e-3          # how far from square to the top a wall may be
 EDGE_SHIFT = 1.25e-3    # of the radius: 0.01 mm at 8 mm
+OVERLAP = 0.02          # of the radius: how far the swept disc reaches in
 
 
 def _beside(shape, edge):
@@ -286,7 +287,10 @@ def shrunk(faces, radius):
 
 
 def _half_disc(at, out, up, r):
-    """The half disc of radius r standing at `at`, on the `out` side."""
+    """The half disc of radius r standing at `at`, on the `out` side, with
+    a strip reaching a little back inward: its flat side would otherwise
+    lie exactly on the side of the shrunk top's prism, and two faces lying
+    on each other are what a union handles worst."""
     from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
                                     BRepBuilderAPI_MakeFace,
                                     BRepBuilderAPI_MakeWire)
@@ -294,14 +298,20 @@ def _half_disc(at, out, up, r):
     from OCP.gp import gp_Pnt
     P = (lambda v: gp_Pnt(*map(float, v)))
     top, side, bottom = at + r * up, at + r * out, at - r * up
-    arc = BRepBuilderAPI_MakeEdge(
-        GC_MakeArcOfCircle(P(bottom), P(side), P(top)).Value()).Edge()
-    back = BRepBuilderAPI_MakeEdge(
-        GC_MakeSegment(P(top), P(bottom)).Value()).Edge()
-    return BRepBuilderAPI_MakeWire(arc, back).Wire()
+    back = -OVERLAP * r * out
+    edges = [
+        GC_MakeArcOfCircle(P(bottom), P(side), P(top)).Value(),
+        GC_MakeSegment(P(top), P(top + back)).Value(),
+        GC_MakeSegment(P(top + back), P(bottom + back)).Value(),
+        GC_MakeSegment(P(bottom + back), P(bottom)).Value(),
+    ]
+    wire = BRepBuilderAPI_MakeWire()
+    for c in edges:
+        wire.Add(BRepBuilderAPI_MakeEdge(c).Edge())
+    return wire.Wire()
 
 
-def _path(face, shift, samples=48):
+def _path(face, shift, samples=24):
     """Each loop of a face rebuilt edge by edge, `shift` along the way:
     edges that come out of a 2D offset can lack the 3D curve a sweep
     reads, so each is sampled through the face and laid again. A corner
@@ -334,7 +344,7 @@ def _path(face, shift, samples=48):
             arr = TColgp_Array1OfPnt(1, len(pts))
             for i, q in enumerate(pts):
                 arr.SetValue(i + 1, gp_Pnt(*map(float, q)))
-            curve = GeomAPI_PointsToBSpline(arr, 3, 8).Curve()
+            curve = GeomAPI_PointsToBSpline(arr, 3, 5).Curve()
             loop.Add(BRepBuilderAPI_MakeEdge(curve).Edge())
             walk.Next()
         if loop.IsDone():
