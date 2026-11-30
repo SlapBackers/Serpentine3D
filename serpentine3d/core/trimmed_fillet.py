@@ -254,8 +254,6 @@ def plan(shape, edges, radius, step=None):
 
 
 def _surface(gu, gv, heights, frame, h, lift):
-    from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface
-    from OCP.GeomAbs import GeomAbs_Shape
     from OCP.TColgp import TColgp_Array2OfPnt
     from OCP.gp import gp_Pnt
     u, v, n = frame
@@ -268,11 +266,25 @@ def _surface(gu, gv, heights, frame, h, lift):
         for j, b in enumerate(gv):
             p = a * u + b * v + (h + rise[i, j] + heights[i, j]) * n
             arr.SetValue(i + 1, j + 1, gp_Pnt(*map(float, p)))
-    fit = GeomAPI_PointsToBSplineSurface()
-    fit.Interpolate(arr)
-    if not fit.IsDone():
-        raise GeometryError("the fillet's surface could not be laid")
-    return fit.Surface()
+    # Through every point, straight between them: a smooth fit through a
+    # grid with a near-vertical drop at the wall rings, overshooting by far
+    # more than the fillet is deep. Straight across a cell, the surface
+    # stays within a cell's sagitta of the arc: step² / 8r, 0.004 mm for a
+    # 0.5 mm grid on an 8 mm fillet.
+    from OCP.Geom import Geom_BSplineSurface
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+
+    def knots(count):
+        k = TColStd_Array1OfReal(1, count)
+        m = TColStd_Array1OfInteger(1, count)
+        for i in range(count):
+            k.SetValue(i + 1, float(i))
+            m.SetValue(i + 1, 2 if i in (0, count - 1) else 1)
+        return k, m
+
+    ku, mu = knots(len(gu))
+    kv, mv = knots(len(gv))
+    return Geom_BSplineSurface(arr, ku, kv, mu, mv, 1, 1)
 
 
 def _outward(solid):
