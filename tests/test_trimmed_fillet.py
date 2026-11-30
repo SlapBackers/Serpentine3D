@@ -132,3 +132,30 @@ def test_a_box_edge_matches_the_kernels_fillet():
     warnings.warn(f"box edge 3mm: volume ours {g.volume(ours):.3f}, "
                   f"kernel {g.volume(kernel):.3f}, exact "
                   f"{20*20*10 - (9 - math.pi * 9 / 4) * 20:.3f}")
+
+
+def test_experiment_kernel_opening(piece):
+    """Experiment: shrink by r and grow back by r with the kernel's own
+    rolling-ball offset, and see whether it copes with the wavy walls."""
+    from OCP.BRepOffset import BRepOffset_Mode
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
+    from OCP.GeomAbs import GeomAbs_JoinType
+    report = []
+    for r in (2.0, 4.0, 8.0):
+        try:
+            start = time.perf_counter()
+            mk = BRepOffsetAPI_MakeOffsetShape()
+            mk.PerformByJoin(piece, -r, 1e-4, BRepOffset_Mode.BRepOffset_Skin,
+                             False, True, GeomAbs_JoinType.GeomAbs_Arc)
+            inner = mk.Shape()
+            mk2 = BRepOffsetAPI_MakeOffsetShape()
+            mk2.PerformByJoin(inner, r, 1e-4, BRepOffset_Mode.BRepOffset_Skin,
+                              False, True, GeomAbs_JoinType.GeomAbs_Arc)
+            opened = mk2.Shape()
+            report.append(f"r={r}: {time.perf_counter() - start:.1f}s, "
+                          f"inner valid {g.is_valid(inner)} vol "
+                          f"{g.volume(inner):.0f}, opened valid "
+                          f"{g.is_valid(opened)} vol {g.volume(opened):.0f}")
+        except Exception as exc:                            # noqa: BLE001
+            report.append(f"r={r}: {type(exc).__name__} {exc}")
+    warnings.warn("kernel opening: " + " | ".join(report))
