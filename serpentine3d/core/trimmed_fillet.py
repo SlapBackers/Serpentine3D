@@ -229,9 +229,11 @@ def _one_face(shape):
     sew = BRepBuilderAPI_Sewing(1e-6)
     sew.Add(shape)
     sew.Perform()
+    from OCP.BRepLib import BRepLib
     bounds = ShapeAnalysis_FreeBounds(sew.SewedShape(), 1e-6, False, False)
-    loops = [BRepBuilderAPI_MakeFace(w, True) for w in
-             _wires(bounds.GetClosedWires())]
+    closed = bounds.GetClosedWires()
+    BRepLib.BuildCurves3d_s(closed)
+    loops = [BRepBuilderAPI_MakeFace(w, True) for w in _wires(closed)]
     loops = [f.Face() for f in loops if f.IsDone()]
     if not loops:
         raise GeometryError("the top's outline could not be read")
@@ -261,7 +263,11 @@ def shrunk(faces, radius):
         mk.Perform(-radius)
         if not mk.IsDone():
             raise GeometryError("the top could not be shrunk by the radius")
-        loops = [BRepBuilderAPI_MakeFace(w, True) for w in _wires(mk.Shape())]
+        from OCP.BRepLib import BRepLib
+        shrunk_shape = mk.Shape()
+        BRepLib.BuildCurves3d_s(shrunk_shape)
+        loops = [BRepBuilderAPI_MakeFace(w, True) for w in
+                 _wires(shrunk_shape)]
         loops = [f.Face() for f in loops if f.IsDone()]
         # a loop inside another is a hole in it
         loops.sort(key=surface_area, reverse=True)
@@ -306,6 +312,8 @@ def swept(wire, face, normal, r):
     out /= np.linalg.norm(out)
     if _inside(face, p + 1e-4 * r * out):
         out = -out
+    from OCP.BRepLib import BRepLib
+    BRepLib.BuildCurves3d_s(wire)
     pipe = BRepOffsetAPI_MakePipeShell(wire)
     pipe.SetMode(gp_Dir(*map(float, n)))
     pipe.SetTransitionMode(
