@@ -250,9 +250,13 @@ def _surface(gu, gv, heights, frame, h, lift):
     from OCP.gp import gp_Pnt
     u, v, n = frame
     arr = TColgp_Array2OfPnt(1, len(gu), 1, len(gv))
+    # lifted just above the top where nothing is cut, fading to nothing
+    # down the arc, so the cutter crosses the top cleanly, a hair inside
+    # where the fillet meets it, and the arc itself is not moved
+    rise = lift * (1.0 + np.clip(heights, -lift * 50, 0) / (lift * 50))
     for i, a in enumerate(gu):
         for j, b in enumerate(gv):
-            p = a * u + b * v + (h + lift + heights[i, j]) * n
+            p = a * u + b * v + (h + rise[i, j] + heights[i, j]) * n
             arr.SetValue(i + 1, j + 1, gp_Pnt(*map(float, p)))
     fit = GeomAPI_PointsToBSplineSurface()
     fit.Interpolate(arr)
@@ -290,7 +294,7 @@ def trimmed_fillet(shape, edges, radius, step=None):
     u, v, n = frame
     # just above the top where nothing is cut, so the cutter crosses the
     # top a hair inside the fillet's edge instead of lying on it
-    lift = 1e-4 * radius
+    lift = 2e-3 * radius
     surface = _surface(gu, gv, heights, frame, h, lift)
     face = BRepBuilderAPI_MakeFace(surface, 1e-6).Face()
     tall = 4 * radius + float(np.ptp(np.asarray(bbox(shape)), axis=0).max())
@@ -304,8 +308,12 @@ def trimmed_fillet(shape, edges, radius, step=None):
                 return f"valid {is_valid(s)}, volume {volume(s):.3f}"
             except Exception as exc:                        # noqa: BLE001
                 return f"unreadable ({exc})"
+        from .geometry import bbox as _bb
         raise GeometryError(
             "the trimmed fillet did not come out clean "
+            f"[top normal {np.round(n, 3).tolist()}, h {h:.3f}, heights "
+            f"{heights.min():.3f}..{heights.max():.3f}, cutter box "
+            f"{np.round(np.asarray(_bb(first)), 2).tolist()}] "
             f"[surface {len(gu)}x{len(gv)}; cutter: {say(first)}; shape: "
             f"{say(shape)}; result: {say(out)}]")
     return out

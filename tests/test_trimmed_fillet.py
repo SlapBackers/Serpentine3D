@@ -127,7 +127,8 @@ def test_a_box_edge_matches_the_kernels_fillet():
             and g.bbox(e)[1][1] < 0.01]
     ours = tf.trimmed_fillet(box, edge, 3.0)
     kernel = g.fillet_edges(box, 3.0, edges=edge)
-    assert g.volume(ours) == pytest.approx(g.volume(kernel), rel=2e-3)
+    assert g.volume(ours) == pytest.approx(g.volume(kernel), rel=2e-3), \
+        tf.plan(box, edge, 3.0)[2].min()
     warnings.warn(f"box edge 3mm: volume ours {g.volume(ours):.3f}, "
                   f"kernel {g.volume(kernel):.3f}, exact "
                   f"{20*20*10 - (9 - math.pi * 9 / 4) * 20:.3f}")
