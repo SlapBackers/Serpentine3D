@@ -536,6 +536,9 @@ def trimmed_fillet(shape, edges, radius):
             if wall.IsSame(top):
                 continue
             faces.extend(_end_face(wall, edge, slab, strips, n, r, notes))
+    from .geometry import surface_area as _area
+    notes.append("faces: " + ", ".join(f"{_area(f):.1f}@{_where(f)}"
+                                       for f in faces))
     # 3. sew, and fill what is left the way Rhino's Patch would
     sew = BRepBuilderAPI_Sewing(SEW * r)
     for f in faces:
@@ -548,11 +551,14 @@ def trimmed_fillet(shape, edges, radius):
     for w in _wires(holes.GetClosedWires()):
         try:
             patches.append(_fill(w, sewn))
-            notes.append(f"gap of {len(_edges(w))} edges patched")
+            from .geometry import surface_area
+            notes.append(f"gap of {len(_edges(w))} edges at {_where(w)} "
+                         f"patched, area {surface_area(patches[-1]):.3f}")
         except Exception as exc:                            # noqa: BLE001
             failed += 1
-            notes.append(f"gap of {len(_edges(w))} edges NOT patched: "
-                         f"{type(exc).__name__}")
+            notes.append(f"gap of {len(_edges(w))} edges at {_where(w)} NOT "
+                         f"patched: {type(exc).__name__}: "
+                         + "; ".join(_where(e) for e in _edges(w)))
     if failed:
         raise GeometryError(f"{failed} gap(s) in the fillet could not be "
                             f"patched ({len(patches)} were) | "
@@ -668,3 +674,11 @@ def _clip(face, solid):
 def _face_normal(face):
     from .geometry import face_normal
     return np.asarray(face_normal(face), float)
+
+
+def _where(shape):
+    """A shape's box, rounded, for the notes."""
+    from .geometry import bbox
+    lo, hi = bbox(shape)
+    return ("[" + ",".join(f"{a:.2f}" for a in lo) + ".."
+            + ",".join(f"{b:.2f}" for b in hi) + "]")
