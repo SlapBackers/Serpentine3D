@@ -430,7 +430,10 @@ def runs(path, edges, radius, step, notes=None):
             if notes is not None:
                 notes.append(f"loop of {len(loop)} points, {int(on.sum())} "
                              f"on a wall, distances {dist.min():.3f}.."
-                             f"{dist.max():.3f}")
+                             f"{dist.max():.3f}, off at " + " ".join(
+                                 f"({q[0]:.1f},{q[1]:.1f}:{d:.2f})"
+                                 for q, d, o in zip(loop, dist, on)
+                                 if not o)[:900])
             # start the walk where the loop is off the walls, if anywhere,
             # so no stretch is split by where the loop happens to begin
             if not on.all():
@@ -630,6 +633,16 @@ def trimmed_fillet(shape, edges, radius):
     fix = ShapeFix_Solid(solid)
     fix.Perform()
     out = _outward(fix.Solid())
+    if not is_valid(out):
+        from OCP.ShapeFix import ShapeFix_Shape
+        whole = ShapeFix_Shape(out)
+        whole.Perform()
+        fixed = _outward(whole.Shape())
+        notes.append(f"shape fixer: valid {is_valid(fixed)}")
+        if is_valid(fixed):
+            out = fixed
+        else:
+            notes.append("bad faces: " + ", ".join(_bad_faces(out)))
     if not is_valid(out) or not (0 < volume(out) < volume(shape)):
         raise GeometryError(
             f"the fillet did not come out clean [valid {is_valid(out)}, "
@@ -729,3 +742,15 @@ def _where(shape):
     lo, hi = bbox(shape)
     return ("[" + ",".join(f"{a:.2f}" for a in lo) + ".."
             + ",".join(f"{b:.2f}" for b in hi) + "]")
+
+
+def _bad_faces(shape):
+    """Where the faces the kernel's checker rejects are, for the notes."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    out = []
+    check = BRepCheck_Analyzer(shape)
+    for f in _faces(shape):
+        if not check.IsValid(f):
+            from .geometry import surface_area
+            out.append(f"{surface_area(f):.1f}@{_where(f)}")
+    return out or ["none by face; the shell or solid"]
