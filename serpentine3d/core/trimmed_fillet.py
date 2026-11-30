@@ -28,6 +28,7 @@ import numpy as np
 from .geometry import GeometryError
 
 _SQUARE = 1e-3          # how far from square to the top a wall may be
+EDGE_SHIFT = 1.25e-3    # of the radius: 0.01 mm at 8 mm (see plan)
 
 
 def _beside(shape, edge):
@@ -236,10 +237,19 @@ def plan(shape, edges, radius, step=None):
     pts = np.column_stack((uu.ravel(), vv.ravel()))
     t = _distance(pts, longer)
     inside = _inside(pts, loops2)
-    heights = -drop(t, radius)
-    # outside the top, carry on down the wall's line: the ball's arc ends
-    # there pointing straight down, and there is nothing there to cut
-    heights[~inside] = -radius
+    # A fillet meets the wall tangent to it, and a cutter that only touches
+    # a face is what booleans handle worst. Measured from EDGE_SHIFT
+    # outside the wall instead, the arc crosses the wall at a slight angle
+    # a little above where the ball would touch it; the surface moves
+    # outward by no more than that. Outside the top it carries on down the
+    # line it crossed the wall on: there is nothing there to cut.
+    eps = EDGE_SHIFT * radius
+    signed = np.where(inside, t, -t) + eps
+    heights = -drop(signed, radius)
+    steep = (radius - eps) / np.sqrt(radius ** 2 - (radius - eps) ** 2)
+    out = signed < eps
+    heights[out] = (-drop(eps, radius)
+                    + steep * (signed[out] - eps)).clip(min=-3 * radius)
     return gu, gv, heights.reshape(uu.shape), (u, v, n), h, top
 
 
