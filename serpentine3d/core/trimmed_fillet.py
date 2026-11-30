@@ -285,7 +285,14 @@ def shrunk(faces, radius):
                 outer[outer.index(holder)] = _faces(
                     boolean_difference(holder, f))[0]
         out.extend(outer)
-    return out
+    # the offset can hand the same loop back twice
+    unique = []
+    for f in out:
+        key = (round(surface_area(f), 6),
+               tuple(np.round(_start(_wires(f)[0])[0], 5)))
+        if key not in [k for k, _f in unique]:
+            unique.append((key, f))
+    return [f for _k, f in unique]
 
 
 def _prism(faces, normal, below, height):
