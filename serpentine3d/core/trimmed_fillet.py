@@ -481,6 +481,7 @@ def trimmed_fillet(shape, edges, radius):
     centre = np.asarray(_start(_wires(top)[0])[0], float)
     h = float(centre @ n)
     step = r / 8
+    notes = []
     # 1. the rails: where the ball's centre can go, seen from above
     wide = pushed_out(top, edges, n, 3 * r)
     path = shrunk(wide, r)
@@ -503,6 +504,8 @@ def trimmed_fillet(shape, edges, radius):
         for f in strip(tops, walls, n, r):
             strips.extend(_faces(boolean_intersection(f, bounds)))
     faces.extend(strips)
+    notes.append(f"top {n.round(3).tolist()}, {len(path)} centre region(s), "
+                 f"{len(strips)} strip face(s)")
     # the faces beside the edges left square, in the fillet's layer,
     # trimmed where the strips run into them
     slab = _prism(wide, n, r, 2 * r)
@@ -510,7 +513,7 @@ def trimmed_fillet(shape, edges, radius):
         for wall in _beside(shape, edge):
             if wall.IsSame(top):
                 continue
-            faces.extend(_end_face(wall, edge, slab, strips, n, r))
+            faces.extend(_end_face(wall, edge, slab, strips, n, r, notes))
     # 3. sew, and fill what is left the way Rhino's Patch would
     sew = BRepBuilderAPI_Sewing(SEW * r)
     for f in faces:
@@ -519,14 +522,19 @@ def trimmed_fillet(shape, edges, radius):
     sewn = sew.SewedShape()
     holes = ShapeAnalysis_FreeBounds(sewn, SEW * r * 10, False, False)
     patches, failed = [], 0
+    from .geometry import edges_of as _edges
     for w in _wires(holes.GetClosedWires()):
         try:
             patches.append(_fill(w, sewn))
-        except Exception:                                   # noqa: BLE001
+            notes.append(f"gap of {len(_edges(w))} edges patched")
+        except Exception as exc:                            # noqa: BLE001
             failed += 1
+            notes.append(f"gap of {len(_edges(w))} edges NOT patched: "
+                         f"{type(exc).__name__}")
     if failed:
         raise GeometryError(f"{failed} gap(s) in the fillet could not be "
-                            f"patched ({len(patches)} were)")
+                            f"patched ({len(patches)} were) | "
+                            + "; ".join(notes))
     sew = BRepBuilderAPI_Sewing(SEW * r * 10)
     sew.Add(sewn)
     for f in patches:
@@ -551,11 +559,11 @@ def trimmed_fillet(shape, edges, radius):
         raise GeometryError(
             f"the fillet did not come out clean [valid {is_valid(out)}, "
             f"volume {volume(shape):.3f} -> {volume(out):.3f}, "
-            f"{len(patches)} gaps patched]")
+            f"{len(patches)} gaps patched] | " + "; ".join(notes))
     return out
 
 
-def _end_face(wall, edge, slab, strips, normal, r):
+def _end_face(wall, edge, slab, strips, normal, r, notes=None):
     """The part of a face left square that stays: its slice in the
     fillet's layer, cut along the strips' ends where they run into it, and
     kept on the side of the middle of its top edge, low down."""
@@ -572,6 +580,9 @@ def _end_face(wall, edge, slab, strips, normal, r):
             d = BRepExtrema_DistShapeShape(e, wall)
             if d.IsDone() and d.Value() < SEW * r:
                 tools.Append(e)
+    if notes is not None:
+        notes.append(f"end: {len(part)} slice(s), {tools.Extent()} strip "
+                     "end(s)")
     if tools.Extent() == 0:
         return part
     args = TopTools_ListOfShape()
@@ -593,6 +604,9 @@ def _end_face(wall, edge, slab, strips, normal, r):
         d = BRepExtrema_DistShapeShape(v, f)
         if d.IsDone() and d.Value() < 1e-6 * max(1.0, r):
             keep.append(f)
+    if notes is not None:
+        notes.append(f"end split into {len(_faces(split.Shape()))}, kept "
+                     f"{len(keep)}")
     return keep or part
 
 
