@@ -3,22 +3,26 @@
 A fillet is what a ball of its radius leaves when rolled along the edge,
 touching both faces. Where a wall bends tighter than the ball, or two
 fillets come closer than two radii, the surface the ball traces folds over
-itself, and the kernel's fillet refuses. Fusion keeps the full radius
-wherever the ball fits and cuts the fold away: the faces left meet in a
-crease, or a ridge where two fillets meet.
+itself and the kernel's fillet refuses. Fusion keeps the full radius
+wherever the ball fits and cuts the fold away.
 
-This makes that fillet for the common case where it is needed most: edges
-around a flat face (a top) over walls that rise square to it (an
-extrusion), for at least the radius. Seen from above, every point of the
-top is then lowered by an amount that depends only on how far it is from
-the nearest picked edge: by the radius at the edge, by nothing a radius
-away, on a quarter circle between. That height field is the trimmed fillet,
-folds and ridges included, with no special cases: a point near two edges
-is lowered for the nearer one. It is laid as one smooth surface over the
-top, and everything above it is cut away.
+For edges around a flat face (a top) over walls that rise square to it (an
+extrusion), the fold never has to be built:
 
-The surface is approximated through a grid of the field, so it is close to
-a true rolling-ball fillet rather than exact: `deviation` says how close.
+1. The ball's centre travels a radius below the top, a radius in from the
+   walls: on the outline of the top shrunk by the radius. Shrinking a flat
+   outline is something the kernel does well in 2D, and it trims the loops
+   a tight bend makes, and parts squeezed between two walls, by itself.
+   Edges that are not being filleted are first pushed out, so the ball
+   never comes near them and they stay square.
+2. What the ball keeps is the shrunk top, a radius deep, and a half disc
+   swept along its outline: a sweep along a path that is already trimmed,
+   so it never folds.
+3. Everything in the top's layer that the ball does not keep is cut away.
+
+The swept disc is a hair larger than the ball (EDGE_SHIFT), so it crosses
+the wall and the top at a slight angle rather than touching them, which is
+what booleans handle worst: the fillet stays within that of a true one.
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ import numpy as np
 from .geometry import GeometryError
 
 _SQUARE = 1e-3          # how far from square to the top a wall may be
-EDGE_SHIFT = 1.25e-3    # of the radius: 0.01 mm at 8 mm (see plan)
+EDGE_SHIFT = 1.25e-3    # of the radius: 0.01 mm at 8 mm
 
 
 def _beside(shape, edge):
@@ -49,71 +53,6 @@ def _flat(face):
     from OCP.GeomAbs import GeomAbs_SurfaceType
     return BRepAdaptor_Surface(face).GetType() == \
         GeomAbs_SurfaceType.GeomAbs_Plane
-
-
-def _samples(shape, count):
-    from .geometry import sample_curve
-    return np.asarray(sample_curve(shape, max(2, int(count))), float)
-
-
-def _length(edge):
-    from . import occ
-    return float(occ.linear_properties(edge).Mass())
-
-
-def _loops(face, step):
-    """Every boundary loop of a face, as sampled closed polylines."""
-    from OCP.BRepTools import BRepTools_WireExplorer
-    from OCP.TopAbs import TopAbs_Orientation
-    from . import occ
-    loops = []
-    exp = occ.TopExp_Explorer(face, occ.WIRE)
-    while exp.More():
-        wire = occ.to_wire(exp.Current())
-        pts = []
-        walk = BRepTools_WireExplorer(wire, face)
-        while walk.More():
-            edge = walk.Current()
-            seg = _samples(edge, _length(edge) / step + 2)
-            if edge.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
-                seg = seg[::-1]
-            pts.extend(seg[:-1])
-            walk.Next()
-        if len(pts) >= 3:
-            loops.append(np.asarray(pts))
-        exp.Next()
-    return loops
-
-
-def _inside(points, loops):
-    """Even-odd test of 2D points against 2D loops."""
-    x, y = points[:, 0], points[:, 1]
-    inside = np.zeros(len(points), bool)
-    for loop in loops:
-        a = loop
-        b = np.roll(loop, -1, axis=0)
-        for (x0, y0), (x1, y1) in zip(a, b):
-            if y0 == y1:
-                continue
-            crosses = (y0 > y) != (y1 > y)
-            xs = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
-            inside ^= crosses & (x < xs)
-    return inside
-
-
-def _distance(points, polylines, chunk=20000):
-    """The distance from each 2D point to the nearest of the polylines."""
-    segs = np.concatenate([np.stack([p[:-1], p[1:]], axis=1)
-                           for p in polylines])
-    a, d = segs[:, 0], segs[:, 1] - segs[:, 0]
-    dd = np.maximum((d * d).sum(axis=1), 1e-30)
-    out = np.empty(len(points))
-    for s in range(0, len(points), chunk):
-        q = points[s:s + chunk, None, :]
-        t = np.clip(((q - a) * d).sum(axis=2) / dd, 0, 1)
-        near = a + t[..., None] * d
-        out[s:s + chunk] = np.sqrt(((q - near) ** 2).sum(axis=2)).min(axis=1)
-    return out
 
 
 def _frame(normal):
@@ -183,110 +122,6 @@ def _square(wall, n):
     return True
 
 
-def plan(shape, edges, radius, step=None):
-    """The height field the fillet is cut from: (grid u, grid v, heights
-    above the top's plane, frame, top height). Heights are 0 on the top
-    away from the edges and -radius at them."""
-    if radius <= 0:
-        raise GeometryError("the radius must be more than 0")
-    top, n = top_of(shape, edges)
-    u, v, n = _frame(n)
-    from . import occ
-    from .geometry import pnt_tuple
-    centre = np.asarray(pnt_tuple(
-        occ.surface_properties(top).CentreOfMass()), float)
-    h = float(centre @ n)
-    lo = np.full(2, np.inf)
-    hi = np.full(2, -np.inf)
-    loops2 = []
-    size = None
-    for loop in _loops(top, radius / 8):
-        flat2 = np.column_stack((loop @ u, loop @ v))
-        loops2.append(flat2)
-        lo = np.minimum(lo, flat2.min(axis=0))
-        hi = np.maximum(hi, flat2.max(axis=0))
-    size = float((hi - lo).max())
-    if step is None:
-        step = max(radius / 16, size / 240)
-    # the picked edges, run on past an end no other picked edge shares, so
-    # the fillet ends square at a face beside it rather than rounding off
-    ends = {}
-    lines = []
-    for edge in edges:
-        pts = _samples(edge, _length(edge) / (step / 4) + 2)
-        lines.append(np.column_stack((pts @ u, pts @ v)))
-        for p in (pts[0], pts[-1]):
-            key = tuple(np.round(p, 6))
-            ends[key] = ends.get(key, 0) + 1
-    reach = 2 * radius + 2 * step
-    longer = []
-    for edge, line in zip(edges, lines):
-        pts = _samples(edge, 3)
-        first, last = tuple(np.round(pts[0], 6)), tuple(np.round(pts[-1], 6))
-        if ends.get(first, 0) == 1:
-            d = line[0] - line[1]
-            line = np.vstack([line[0] + reach * d / np.linalg.norm(d), line])
-        if ends.get(last, 0) == 1:
-            d = line[-1] - line[-2]
-            line = np.vstack([line, line[-1] + reach * d / np.linalg.norm(d)])
-        longer.append(line)
-    margin = 2 * step
-    gu = np.arange(lo[0] - margin, hi[0] + margin + step / 2, step)
-    gv = np.arange(lo[1] - margin, hi[1] + margin + step / 2, step)
-    uu, vv = np.meshgrid(gu, gv, indexing="ij")
-    pts = np.column_stack((uu.ravel(), vv.ravel()))
-    t = _distance(pts, longer)
-    inside = _inside(pts, loops2)
-    # A fillet meets the wall tangent to it, and a cutter that only touches
-    # a face is what booleans handle worst. Measured from EDGE_SHIFT
-    # outside the wall instead, the arc crosses the wall at a slight angle
-    # a little above where the ball would touch it; the surface moves
-    # outward by no more than that. Outside the top it carries on down the
-    # line it crossed the wall on: there is nothing there to cut.
-    eps = EDGE_SHIFT * radius
-    signed = np.where(inside, t, -t) + eps
-    heights = -drop(signed, radius)
-    steep = (radius - eps) / np.sqrt(radius ** 2 - (radius - eps) ** 2)
-    out = signed < eps
-    heights[out] = (-drop(eps, radius)
-                    + steep * (signed[out] - eps)).clip(min=-3 * radius)
-    return gu, gv, heights.reshape(uu.shape), (u, v, n), h, top
-
-
-def _surface(gu, gv, heights, frame, h, lift):
-    from OCP.TColgp import TColgp_Array2OfPnt
-    from OCP.gp import gp_Pnt
-    u, v, n = frame
-    arr = TColgp_Array2OfPnt(1, len(gu), 1, len(gv))
-    # lifted just above the top where nothing is cut, fading to nothing
-    # down the arc, so the cutter crosses the top cleanly, a hair inside
-    # where the fillet meets it, and the arc itself is not moved
-    rise = lift * (1.0 + np.clip(heights, -lift * 50, 0) / (lift * 50))
-    for i, a in enumerate(gu):
-        for j, b in enumerate(gv):
-            p = a * u + b * v + (h + rise[i, j] + heights[i, j]) * n
-            arr.SetValue(i + 1, j + 1, gp_Pnt(*map(float, p)))
-    # Through every point, straight between them: a smooth fit through a
-    # grid with a near-vertical drop at the wall rings, overshooting by far
-    # more than the fillet is deep. Straight across a cell, the surface
-    # stays within a cell's sagitta of the arc: step² / 8r, 0.004 mm for a
-    # 0.5 mm grid on an 8 mm fillet.
-    from OCP.Geom import Geom_BSplineSurface
-    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
-
-    def knots(count):
-        k = TColStd_Array1OfReal(1, count)
-        m = TColStd_Array1OfInteger(1, count)
-        for i in range(count):
-            k.SetValue(i + 1, float(i))
-            m.SetValue(i + 1, 2 if i in (0, count - 1) else 1)
-        return k, m
-
-    ku, mu = knots(len(gu))
-    kv, mv = knots(len(gv))
-    return Geom_BSplineSurface(arr, ku, kv, mu, mv, 1, 1)
-
-
 def _outward(solid):
     """A solid with its faces turned outward: a prism swept from a face can
     come out inside out, and then holds everything but itself."""
@@ -301,42 +136,206 @@ def _outward(solid):
     return s
 
 
-def trimmed_fillet(shape, edges, radius, step=None):
-    """`shape` with `edges` filleted at `radius`, trimmed wherever the
-    rolling ball cannot fit. See the module's docstring for where it
-    applies; GeometryError elsewhere."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+# --- the three steps --------------------------------------------------------
+
+def _faces(shape):
+    from . import occ
+    out = []
+    exp = occ.TopExp_Explorer(shape, occ.FACE)
+    while exp.More():
+        out.append(occ.to_face(exp.Current()))
+        exp.Next()
+    return out
+
+
+def _wires(shape):
+    from . import occ
+    out = []
+    exp = occ.TopExp_Explorer(shape, occ.WIRE)
+    while exp.More():
+        out.append(occ.to_wire(exp.Current()))
+        exp.Next()
+    return out
+
+
+def _inside(face, point) -> bool:
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.TopAbs import TopAbs_State
+    from OCP.gp import gp_Pnt
+    c = BRepClass_FaceClassifier(face, gp_Pnt(*map(float, point)), 1e-7)
+    return c.State() == TopAbs_State.TopAbs_IN
+
+
+def _start(wire):
+    """(point, unit tangent) where a wire starts."""
+    from OCP.BRepAdaptor import BRepAdaptor_CompCurve
+    from OCP.gp import gp_Pnt, gp_Vec
+    c = BRepAdaptor_CompCurve(wire)
+    p, d = gp_Pnt(), gp_Vec()
+    c.D1(c.FirstParameter(), p, d)
+    t = np.array([d.X(), d.Y(), d.Z()])
+    return np.array([p.X(), p.Y(), p.Z()]), t / np.linalg.norm(t)
+
+
+def _fuse(shapes):
+    from .geometry import boolean_union
+    out = shapes[0]
+    for s in shapes[1:]:
+        out = boolean_union(out, s)
+    return out
+
+
+def _unified(shape):
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+    u = ShapeUpgrade_UnifySameDomain(shape, True, True, True)
+    u.Build()
+    return u.Shape()
+
+
+def pushed_out(top, picked, normal, reach):
+    """The top, with every edge that is not being filleted pushed out by
+    `reach`: a face the ball rolls over at those edges instead of turning."""
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
     from OCP.gp import gp_Vec
-    from .geometry import bbox, boolean_difference, is_valid, volume
+    from .geometry import edges_of, sample_curve
+    n = np.asarray(normal, float)
+    pieces = [top]
+    for edge in edges_of(top):
+        if any(edge.IsSame(p) for p in picked):
+            continue
+        a, mid, b = (np.asarray(p, float) for p in sample_curve(edge, 3))
+        m = np.cross(b - a, n)
+        if np.linalg.norm(m) < 1e-12:
+            continue
+        m /= np.linalg.norm(m)
+        if _inside(top, mid + 1e-4 * reach * m):
+            m = -m
+        pieces.append(BRepPrimAPI_MakePrism(
+            edge, gp_Vec(*map(float, m * reach))).Shape())
+    faces = _faces(_unified(_fuse(pieces)))
+    if not faces:
+        raise GeometryError("the top could not be widened")
+    return faces
+
+
+def shrunk(faces, radius):
+    """Where the ball's centre can go: the faces shrunk by the radius, as
+    faces (empty if nowhere is wide enough)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset
+    from OCP.GeomAbs import GeomAbs_JoinType
+    from .geometry import surface_area
+    out = []
+    for face in faces:
+        mk = BRepOffsetAPI_MakeOffset(face, GeomAbs_JoinType.GeomAbs_Arc)
+        mk.Perform(-radius)
+        if not mk.IsDone():
+            raise GeometryError("the top could not be shrunk by the radius")
+        loops = [BRepBuilderAPI_MakeFace(w, True) for w in _wires(mk.Shape())]
+        loops = [f.Face() for f in loops if f.IsDone()]
+        # a loop inside another is a hole in it
+        loops.sort(key=surface_area, reverse=True)
+        from .geometry import boolean_difference
+        outer = []
+        for f in loops:
+            probe = _start(_wires(f)[0])[0]
+            holder = next((o for o in outer if _inside(o, probe)), None)
+            if holder is None:
+                outer.append(f)
+            else:
+                outer[outer.index(holder)] = _faces(
+                    boolean_difference(holder, f))[0]
+        out.extend(outer)
+    return out
+
+
+def _half_disc(at, out, up, r):
+    """The half disc of radius r standing at `at`, on the `out` side."""
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
+                                    BRepBuilderAPI_MakeFace,
+                                    BRepBuilderAPI_MakeWire)
+    from OCP.GC import GC_MakeArcOfCircle, GC_MakeSegment
+    from OCP.gp import gp_Pnt
+    P = (lambda v: gp_Pnt(*map(float, v)))
+    top, side, bottom = at + r * up, at + r * out, at - r * up
+    arc = BRepBuilderAPI_MakeEdge(
+        GC_MakeArcOfCircle(P(bottom), P(side), P(top)).Value()).Edge()
+    back = BRepBuilderAPI_MakeEdge(
+        GC_MakeSegment(P(top), P(bottom)).Value()).Edge()
+    return BRepBuilderAPI_MakeWire(arc, back).Wire()
+
+
+def swept(wire, face, normal, r):
+    """The half disc swept along a loop of the shrunk top, outward."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_TransitionMode
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
+    from OCP.gp import gp_Dir
+    n = np.asarray(normal, float)
+    p, t = _start(wire)
+    out = np.cross(t, n)
+    out /= np.linalg.norm(out)
+    if _inside(face, p + 1e-4 * r * out):
+        out = -out
+    pipe = BRepOffsetAPI_MakePipeShell(wire)
+    pipe.SetMode(gp_Dir(*map(float, n)))
+    pipe.SetTransitionMode(
+        BRepBuilderAPI_TransitionMode.BRepBuilderAPI_RoundCorner)
+    pipe.Add(_half_disc(p, out, n, r), False, False)
+    pipe.Build()
+    if not pipe.IsDone():
+        raise GeometryError("the ball's path could not be swept")
+    pipe.MakeSolid()
+    return _outward(pipe.Shape())
+
+
+def _prism(faces, normal, below, height):
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.gp import gp_Vec
+    from .geometry import translate
+    n = np.asarray(normal, float)
+    out = []
+    for f in faces:
+        base = translate(f, tuple(map(float, -below * n)))
+        out.append(_outward(BRepPrimAPI_MakePrism(
+            base, gp_Vec(*map(float, height * n))).Shape()))
+    return _fuse(out)
+
+
+def trimmed_fillet(shape, edges, radius):
+    """`shape` with `edges` filleted at `radius`, trimmed wherever the
+    rolling ball cannot fit. GeometryError where it does not apply (see the
+    module's docstring) or does not come out clean."""
+    from .geometry import (boolean_difference, is_valid, translate,
+                           volume)
     edges = list(edges)
     if not edges:
         raise GeometryError("pick the edges to fillet")
-    gu, gv, heights, frame, h, top = plan(shape, edges, radius, step)
-    u, v, n = frame
-    # just above the top where nothing is cut, so the cutter crosses the
-    # top a hair inside the fillet's edge instead of lying on it
-    lift = 2e-3 * radius
-    surface = _surface(gu, gv, heights, frame, h, lift)
-    face = BRepBuilderAPI_MakeFace(surface, 1e-6).Face()
-    tall = 4 * radius + float(np.ptp(np.asarray(bbox(shape)), axis=0).max())
-    cutter = _outward(BRepPrimAPI_MakePrism(
-        face, gp_Vec(*map(float, n * tall))).Shape())
-    first = cutter
-    out = boolean_difference(shape, cutter)
+    if radius <= 0:
+        raise GeometryError("the radius must be more than 0")
+    top, n = top_of(shape, edges)
+    n = np.asarray(n, float) / np.linalg.norm(n)
+    r = radius
+    ball = r * (1 + EDGE_SHIFT)
+    wide = pushed_out(top, edges, n, 3 * r)
+    path = shrunk(wide, r)
+    if not path:
+        raise GeometryError("the face is narrower than twice the radius "
+                            "everywhere")
+    # what the ball keeps: the shrunk top, from below its centre to above
+    # the top, and the half disc along its outline, a radius down
+    kept = [_prism(path, n, 2 * r, 2 * r + ball + r)]
+    for face in path:
+        low = translate(face, tuple(map(float, -r * n)))
+        for wire in _wires(low):
+            kept.append(swept(wire, low, n, ball))
+    kept = _fuse(kept)
+    layer = _prism(wide, n, r, r + ball)
+    cut = boolean_difference(layer, kept)
+    out = boolean_difference(shape, cut)
     if not is_valid(out) or volume(out) >= volume(shape) - 1e-9:
-        def say(s):
-            try:
-                return f"valid {is_valid(s)}, volume {volume(s):.3f}"
-            except Exception as exc:                        # noqa: BLE001
-                return f"unreadable ({exc})"
-        from .geometry import bbox as _bb
         raise GeometryError(
             "the trimmed fillet did not come out clean "
-            f"[top normal {np.round(n, 3).tolist()}, h {h:.3f}, heights "
-            f"{heights.min():.3f}..{heights.max():.3f}, cutter box "
-            f"{np.round(np.asarray(_bb(first)), 2).tolist()}] "
-            f"[surface {len(gu)}x{len(gv)}; cutter: {say(first)}; shape: "
-            f"{say(shape)}; result: {say(out)}]")
-    return out
-
+            f"[valid {is_valid(out)}, volume {volume(shape):.3f} -> "
+            f"{volume(out):.3f}; kept valid {is_valid(kept)}, cut valid "
+            f"{is_valid(cut)} volume {volume(cut):.3f}]")
+    return _unified(out)
