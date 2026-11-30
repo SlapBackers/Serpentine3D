@@ -87,6 +87,9 @@ def top_of(shape, edges):
     if not common:
         raise GeometryError("the edges don't all border one flat face")
     best = None
+    from .geometry import surface_area
+    # where two faces would do (a box's edge), the larger is the top
+    common.sort(key=surface_area, reverse=True)
     for top in common:
         n = np.asarray(face_normal(top), float)
         ok = True
@@ -447,6 +450,8 @@ def _fill(wire, sewn):
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeFilling
     from OCP.GeomAbs import GeomAbs_Shape
     from .geometry import edges_of
+    from OCP.BRepLib import BRepLib
+    BRepLib.BuildCurves3d_s(wire)
     flat = BRepBuilderAPI_MakeFace(wire, True)
     if flat.IsDone():
         return flat.Face()
