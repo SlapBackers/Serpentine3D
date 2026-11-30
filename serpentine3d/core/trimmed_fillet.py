@@ -597,9 +597,14 @@ def _end_face(wall, edge, slab, strips, normal, r, notes=None):
     if not part:
         return []
     tools = TopTools_ListOfShape()
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.gp import gp_Pnt
     for s in strips:
         for e in edges_of(s):
-            d = BRepExtrema_DistShapeShape(e, wall)
+            # an edge lying in the face, not one ending on it
+            mid = sample_curve(e, 3)[1]
+            v = BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, mid))).Vertex()
+            d = BRepExtrema_DistShapeShape(v, wall)
             if d.IsDone() and d.Value() < SEW * r:
                 tools.Append(e)
     if notes is not None:
