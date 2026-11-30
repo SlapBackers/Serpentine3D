@@ -485,55 +485,6 @@ def runs(path, edges, radius, step, notes=None):
             for st in out]
 
 
-def _extended(walls, radius, step):
-    """The picked edges as point lines, each free end carried straight on
-    for twice the radius: the fillet runs on past an end until the face
-    left square cuts it."""
-    out = [w.copy() for w in walls]
-    for end, tangent in _free_ends(walls, step):
-        for i, w in enumerate(out):
-            if np.linalg.norm(w[0] - end) < 1e-9:
-                out[i] = np.vstack([[end + 2 * radius * tangent], w])
-            elif np.linalg.norm(w[-1] - end) < 1e-9:
-                out[i] = np.vstack([w, [end + 2 * radius * tangent]])
-    return out
-
-
-def _lens(edge, walls, normal, radius):
-    """A flat face left square, in the fillet's layer: from the fillet's
-    floor up to where the ball's surface meets it."""
-    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
-                                    BRepBuilderAPI_MakeFace,
-                                    BRepBuilderAPI_MakeWire)
-    from OCP.GeomAPI import GeomAPI_PointsToBSpline
-    from OCP.GeomAbs import GeomAbs_Shape
-    from OCP.TColgp import TColgp_Array1OfPnt
-    from OCP.gp import gp_Pnt
-    from .geometry import sample_curve
-    n = np.asarray(normal, float)
-    pts = np.asarray(sample_curve(edge, 200), float)
-    _near, d = _nearest(pts, walls)
-    prof = pts - drop(d, radius)[:, None] * n
-    floor = pts[[0, -1]] - radius * n
-    arr = TColgp_Array1OfPnt(1, len(prof))
-    for i, q in enumerate(prof):
-        arr.SetValue(i + 1, gp_Pnt(*map(float, q)))
-    fit = GeomAPI_PointsToBSpline(arr, 1, 1, GeomAbs_Shape.GeomAbs_C0, 1e-7)
-    if not fit.IsDone():
-        return None
-    wire = BRepBuilderAPI_MakeWire()
-    wire.Add(BRepBuilderAPI_MakeEdge(fit.Curve()).Edge())
-    corners = [prof[-1], floor[1], floor[0], prof[0]]
-    for a, b in zip(corners, corners[1:]):
-        if np.linalg.norm(a - b) > 1e-7:
-            wire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(*map(float, a)),
-                                             gp_Pnt(*map(float, b))).Edge())
-    if not wire.IsDone():
-        return None
-    mk = BRepBuilderAPI_MakeFace(wire.Wire(), True)
-    return mk.Face() if mk.IsDone() else None
-
-
 def _free_ends(walls, step):
     """(end point, outward unit tangent) of each end of the picked edges
     that no other picked edge continues."""
@@ -778,20 +729,11 @@ def trimmed_fillet(shape, edges, radius):
     # the faces beside the edges left square, in the fillet's layer,
     # trimmed where the strips run into them
     slab = _prism(wide, n, r, 2 * r)
-    from .geometry import sample_curve as _sample
-    wall_lines = _extended([np.asarray(_sample(e, 400), float)
-                            for e in edges], r, step)
     for edge in others:
         for wall in _beside(shape, edge):
             if wall.IsSame(top):
                 continue
-            lens = _lens(edge, wall_lines, n, r) if _flat(wall) else None
-            if lens is not None:
-                faces.append(lens)
-                notes.append("end cut along the ball's profile")
-            else:
-                faces.extend(_end_face(wall, edge, slab, strips, n, r,
-                                       notes))
+            faces.extend(_end_face(wall, edge, slab, strips, n, r, notes))
     from .geometry import surface_area as _area
     notes.append("faces: " + ", ".join(f"{_area(f):.1f}@{_where(f)}"
                                        for f in faces))
@@ -803,6 +745,8 @@ def trimmed_fillet(shape, edges, radius):
     sewn = sew.SewedShape()
     holes = ShapeAnalysis_FreeBounds(sewn, SEW * r * 10, False, False)
     patches, failed = [], 0
+    from .geometry import sample_curve as _sample
+    wall_lines = [np.asarray(_sample(e, 400), float) for e in edges]
     from .geometry import edges_of as _edges
     for w in _wires(holes.GetClosedWires()):
         try:
