@@ -301,9 +301,19 @@ def trimmed_fillet(shape, edges, radius, step=None):
     base = translate(base, tuple(map(float, -(radius * 1.5) * n)))
     reach = BRepPrimAPI_MakePrism(
         base, gp_Vec(*map(float, n * (radius * 1.5 + tall)))).Shape()
+    first = cutter
     cutter = boolean_intersection(cutter, reach)
     out = boolean_difference(shape, cutter)
     if not is_valid(out) or volume(out) >= volume(shape) - 1e-9:
-        raise GeometryError("the trimmed fillet did not come out clean")
+        def say(s):
+            try:
+                return f"valid {is_valid(s)}, volume {volume(s):.3f}"
+            except Exception as exc:                        # noqa: BLE001
+                return f"unreadable ({exc})"
+        raise GeometryError(
+            "the trimmed fillet did not come out clean "
+            f"[surface {len(gu)}x{len(gv)}; cutter: {say(first)}; reach: "
+            f"{say(reach)}; cutter there: {say(cutter)}; shape: "
+            f"{say(shape)}; result: {say(out)}]")
     return out
 
