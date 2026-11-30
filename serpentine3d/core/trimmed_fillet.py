@@ -206,8 +206,12 @@ def pushed_out(top, picked, normal, reach):
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
     from OCP.gp import gp_Vec
     from .geometry import edges_of, sample_curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakePolygon
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.gp import gp_Pnt
     n = np.asarray(normal, float)
     pieces = [top]
+    pushed = []                     # (end points, outward direction)
     for edge in edges_of(top):
         if any(edge.IsSame(p) for p in picked):
             continue
@@ -220,6 +224,24 @@ def pushed_out(top, picked, normal, reach):
             m = -m
         pieces.append(BRepPrimAPI_MakePrism(
             edge, gp_Vec(*map(float, m * reach))).Shape())
+        pushed.append(((a, b), m))
+    # where two pushed edges meet, the square between them, or the corner
+    # is left as a notch that the shrink then rounds into a hole
+    tol = 1e-6 * max(1.0, reach)
+    for i, (ends1, m1) in enumerate(pushed):
+        for ends2, m2 in pushed[i + 1:]:
+            for v in ends1:
+                if not any(np.linalg.norm(v - w) < tol for w in ends2):
+                    continue
+                if np.linalg.norm(np.cross(m1, m2)) < 1e-6:
+                    continue
+                quad = BRepBuilderAPI_MakePolygon()
+                for q in (v, v + reach * m1, v + reach * (m1 + m2),
+                          v + reach * m2):
+                    quad.Add(gp_Pnt(*map(float, q)))
+                quad.Close()
+                pieces.append(BRepBuilderAPI_MakeFace(quad.Wire(),
+                                                      True).Face())
     return _one_face(_fuse(pieces))
 
 
@@ -393,10 +415,17 @@ def runs(path, edges, radius, step, notes=None):
         length = float(occ.linear_properties(e).Mass())
         walls.append(np.asarray(sample_curve(e, max(8, int(length / step
                                                             * 4))), float))
+    ends = _free_ends(walls, step)
     out = []
     for face in path:
         for loop in _sample_loop(face, step):
             near, dist = _nearest(loop, walls)
+            for end, tangent in ends:
+                along = (loop - end) @ tangent
+                foot = end + along[:, None] * tangent
+                gap = np.linalg.norm(loop - foot, axis=1)
+                use = (along > 0) & (along < 2 * radius) & (gap < dist)
+                near[use], dist[use] = foot[use], gap[use]
             on = np.abs(dist - radius) < 0.05 * radius
             if notes is not None:
                 notes.append(f"loop of {len(loop)} points, {int(on.sum())} "
@@ -424,6 +453,24 @@ def runs(path, edges, radius, step, notes=None):
                 out.append(stretch)
     return [(np.array([s[0] for s in st]), np.array([s[1] for s in st]))
             for st in out]
+
+
+def _free_ends(walls, step):
+    """(end point, outward unit tangent) of each end of the picked edges
+    that no other picked edge continues."""
+    tol = 1e-3 * step
+    out = []
+    for i, w in enumerate(walls):
+        for end, inner in ((w[0], w[1]), (w[-1], w[-2])):
+            shared = any(np.linalg.norm(end - o[0]) < tol
+                         or np.linalg.norm(end - o[-1]) < tol
+                         for j, o in enumerate(walls) if j != i)
+            if shared:
+                continue
+            t = end - inner
+            if np.linalg.norm(t) > 1e-12:
+                out.append((end, t / np.linalg.norm(t)))
+    return out
 
 
 def strip(tops, walls, normal, radius):
