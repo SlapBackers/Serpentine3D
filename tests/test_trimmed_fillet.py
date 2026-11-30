@@ -113,9 +113,12 @@ def test_the_ends_stay_square(piece):
 
 def test_edges_not_around_one_flat_face_are_refused():
     box = g.make_box((0, 0, 0), 10, 10, 10)
-    top = [e for e in g.edges_of(box) if g.bbox(e)[0][2] > 9.99][:1]
+    # the top's front edge and the back right upright share no face
+    top = [e for e in g.edges_of(box) if g.bbox(e)[0][2] > 9.99
+           and g.bbox(e)[1][1] < 0.01]
     side = [e for e in g.edges_of(box)
-            if g.bbox(e)[1][2] - g.bbox(e)[0][2] > 9.99][:1]
+            if g.bbox(e)[1][2] - g.bbox(e)[0][2] > 9.99
+            and g.bbox(e)[0][0] > 9.99 and g.bbox(e)[0][1] > 9.99]
     with pytest.raises(g.GeometryError):
         tf.trimmed_fillet(box, top + side, 2.0)
 

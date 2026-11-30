@@ -301,7 +301,48 @@ def _half_disc(at, out, up, r):
     return BRepBuilderAPI_MakeWire(arc, back).Wire()
 
 
-def swept(wire, face, normal, r):
+def _path(face, shift, samples=48):
+    """Each loop of a face rebuilt edge by edge, `shift` along the way:
+    edges that come out of a 2D offset can lack the 3D curve a sweep
+    reads, so each is sampled through the face and laid again. A corner
+    between two edges stays a corner."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
+                                    BRepBuilderAPI_MakeWire)
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAPI import GeomAPI_PointsToBSpline
+    from OCP.TColgp import TColgp_Array1OfPnt
+    from OCP.TopAbs import TopAbs_Orientation
+    from OCP.gp import gp_Pnt
+    shift = np.asarray(shift, float)
+    out = []
+    for wire in _wires(face):
+        loop = BRepBuilderAPI_MakeWire()
+        walk = BRepTools_WireExplorer(wire, face)
+        while walk.More():
+            edge = walk.Current()
+            c = BRepAdaptor_Curve(edge, face)
+            us = np.linspace(c.FirstParameter(), c.LastParameter(), samples)
+            pts = [c.Value(float(u)) for u in us]
+            pts = np.array([[p.X(), p.Y(), p.Z()] for p in pts]) + shift
+            if edge.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+                pts = pts[::-1]
+            if np.linalg.norm(pts[-1] - pts[0]) < 1e-6 and \
+                    np.ptp(pts, axis=0).max() < 1e-6:
+                walk.Next()
+                continue
+            arr = TColgp_Array1OfPnt(1, len(pts))
+            for i, q in enumerate(pts):
+                arr.SetValue(i + 1, gp_Pnt(*map(float, q)))
+            curve = GeomAPI_PointsToBSpline(arr, 3, 8).Curve()
+            loop.Add(BRepBuilderAPI_MakeEdge(curve).Edge())
+            walk.Next()
+        if loop.IsDone():
+            out.append(loop.Wire())
+    return out
+
+
+def swept(wire, face, normal, r, down=0.0):
     """The half disc swept along a loop of the shrunk top, outward."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_TransitionMode
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
@@ -310,10 +351,8 @@ def swept(wire, face, normal, r):
     p, t = _start(wire)
     out = np.cross(t, n)
     out /= np.linalg.norm(out)
-    if _inside(face, p + 1e-4 * r * out):
+    if _inside(face, p + down * n + 1e-4 * r * out):
         out = -out
-    from OCP.BRepLib import BRepLib
-    BRepLib.BuildCurves3d_s(wire)
     pipe = BRepOffsetAPI_MakePipeShell(wire)
     pipe.SetMode(gp_Dir(*map(float, n)))
     pipe.SetTransitionMode(
@@ -363,10 +402,8 @@ def trimmed_fillet(shape, edges, radius):
     # the top, and the half disc along its outline, a radius down
     kept = [_prism(path, n, 2 * r, 2 * r + ball + r)]
     for face in path:
-        from . import occ
-        low = occ.to_face(translate(face, tuple(map(float, -r * n))))
-        for wire in _wires(low):
-            kept.append(swept(wire, low, n, ball))
+        for wire in _path(face, -r * n):
+            kept.append(swept(wire, face, n, ball, down=r))
     sweeps = [volume(k) for k in kept[1:]]
     first = volume(kept[0])
     kept = _fuse(kept)
