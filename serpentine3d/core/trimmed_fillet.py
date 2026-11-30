@@ -128,11 +128,14 @@ def _outward(solid):
     from OCP.BRepLib import BRepLib
     from OCP.TopoDS import TopoDS
     from . import occ
+    from .geometry import volume
     exp = occ.TopExp_Explorer(solid, occ.SOLID)
     if not exp.More():
         return solid
     s = TopoDS.Solid_s(exp.Current())
     BRepLib.OrientClosedSolid_s(s)
+    if volume(s) < 0:
+        s = TopoDS.Solid_s(s.Reversed())
     return s
 
 
@@ -214,10 +217,35 @@ def pushed_out(top, picked, normal, reach):
             m = -m
         pieces.append(BRepPrimAPI_MakePrism(
             edge, gp_Vec(*map(float, m * reach))).Shape())
-    faces = _faces(_unified(_fuse(pieces)))
-    if not faces:
-        raise GeometryError("the top could not be widened")
-    return faces
+    return _one_face(_fuse(pieces))
+
+
+def _one_face(shape):
+    """Flat faces lying side by side, as faces bounded by their outlines:
+    shrinking each piece apart is not shrinking the whole."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing
+    from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
+    from .geometry import boolean_difference, surface_area
+    sew = BRepBuilderAPI_Sewing(1e-6)
+    sew.Add(shape)
+    sew.Perform()
+    bounds = ShapeAnalysis_FreeBounds(sew.SewedShape(), 1e-6, False, False)
+    loops = [BRepBuilderAPI_MakeFace(w, True) for w in
+             _wires(bounds.GetClosedWires())]
+    loops = [f.Face() for f in loops if f.IsDone()]
+    if not loops:
+        raise GeometryError("the top's outline could not be read")
+    loops.sort(key=surface_area, reverse=True)
+    outer = []
+    for f in loops:
+        probe = _start(_wires(f)[0])[0]
+        holder = next((o for o in outer if _inside(o, probe)), None)
+        if holder is None:
+            outer.append(f)
+        else:
+            outer[outer.index(holder)] = _faces(
+                boolean_difference(holder, f))[0]
+    return outer
 
 
 def shrunk(faces, radius):
