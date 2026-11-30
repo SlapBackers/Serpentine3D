@@ -531,9 +531,80 @@ def strip(tops, walls, normal, radius):
     return _faces(loft.Shape())
 
 
-def _fill(wire, sewn):
+def _wire_points(wire, per_edge=24):
+    """Points around a wire, in order."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.TopAbs import TopAbs_Orientation
+    pts = []
+    walk = BRepTools_WireExplorer(wire)
+    while walk.More():
+        edge = walk.Current()
+        c = BRepAdaptor_Curve(edge)
+        us = np.linspace(c.FirstParameter(), c.LastParameter(), per_edge)
+        seg = [c.Value(float(u)) for u in us]
+        seg = np.array([[q.X(), q.Y(), q.Z()] for q in seg])
+        if edge.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+            seg = seg[::-1]
+        pts.extend(seg[:-1])
+        walk.Next()
+    return np.asarray(pts)
+
+
+def _inside_polygon(points, polygon):
+    """Which 2D points lie inside a closed 2D polygon (ray casting)."""
+    x, y = points[:, 0], points[:, 1]
+    inside = np.zeros(len(points), bool)
+    px, py = polygon[:, 0], polygon[:, 1]
+    qx, qy = np.roll(px, -1), np.roll(py, -1)
+    for ax, ay, bx, by in zip(px, py, qx, qy):
+        crosses = (ay > y) != (by > y)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xs = ax + (y - ay) * (bx - ax) / (by - ay)
+        inside ^= crosses & (x < xs)
+    return inside
+
+
+def ball_points(wire, walls, normal, h, radius, spacing):
+    """Points inside a hole, at the height a ball rolled along the walls
+    leaves there: what Rhino's Patch is given beside the hole's edges."""
+    u, v, n = _frame(normal)
+    ring = _wire_points(wire)
+    if len(ring) < 3:
+        return []
+    flat = np.stack([ring @ u, ring @ v], axis=1)
+    lo, hi = flat.min(axis=0), flat.max(axis=0)
+    gu = np.arange(lo[0] + spacing / 2, hi[0], spacing)
+    gv = np.arange(lo[1] + spacing / 2, hi[1], spacing)
+    if not len(gu) or not len(gv):
+        return []
+    grid = np.array([(a, b) for a in gu for b in gv])
+    grid = grid[_inside_polygon(grid, flat)]
+    if not len(grid):
+        return []
+    # keep clear of the hole's edges, where the patch is held already
+    seg_a, seg_b = flat, np.roll(flat, -1, axis=0)
+    d = seg_b - seg_a
+    dd = np.maximum((d * d).sum(axis=1), 1e-30)
+    q = grid[:, None, :]
+    s = np.clip(((q - seg_a) * d).sum(axis=2) / dd, 0, 1)
+    edge_gap = np.sqrt(((q - (seg_a + s[..., None] * d)) ** 2)
+                       .sum(axis=2)).min(axis=1)
+    grid = grid[edge_gap > spacing / 2]
+    if not len(grid):
+        return []
+    wall2 = [np.stack([w @ u, w @ v], axis=1) for w in walls]
+    pts3 = np.array([[a, b, 0.0] for a, b in grid])
+    walls3 = [np.concatenate([w, np.zeros((len(w), 1))], axis=1)
+              for w in wall2]
+    _near, t = _nearest(pts3, walls3)
+    z = h - drop(t, radius)
+    return [a * u + b * v + zz * n for (a, b), zz in zip(grid, z)]
+
+
+def _fill(wire, sewn, inside=()):
     """A face across a hole: flat if the hole is flat, otherwise a patch
-    through its edges (Rhino's Patch)."""
+    through its edges (Rhino's Patch), and through `inside` points."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeFilling
     from OCP.GeomAbs import GeomAbs_Shape
@@ -546,6 +617,9 @@ def _fill(wire, sewn):
     patch = BRepOffsetAPI_MakeFilling()
     for edge in edges_of(wire):
         patch.Add(edge, GeomAbs_Shape.GeomAbs_C0)
+    from OCP.gp import gp_Pnt
+    for q in inside:
+        patch.Add(gp_Pnt(*map(float, q)))
     patch.Build()
     if not patch.IsDone():
         raise GeometryError("a gap in the fillet could not be patched")
@@ -624,10 +698,13 @@ def trimmed_fillet(shape, edges, radius):
     sewn = sew.SewedShape()
     holes = ShapeAnalysis_FreeBounds(sewn, SEW * r * 10, False, False)
     patches, failed = [], 0
+    from .geometry import sample_curve as _sample
+    wall_lines = [np.asarray(_sample(e, 400), float) for e in edges]
     from .geometry import edges_of as _edges
     for w in _wires(holes.GetClosedWires()):
         try:
-            patches.append(_fill(w, sewn))
+            patches.append(_fill(w, sewn, ball_points(
+                w, wall_lines, n, h, r, max(r / 4, step))))
             from .geometry import surface_area
             notes.append(f"gap of {len(_edges(w))} edges at {_where(w)} "
                          f"patched, area {surface_area(patches[-1]):.3f}")
