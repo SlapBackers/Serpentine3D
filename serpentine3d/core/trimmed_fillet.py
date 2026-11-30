@@ -602,6 +602,53 @@ def ball_points(wire, walls, normal, h, radius, spacing):
     return [a * u + b * v + zz * n for (a, b), zz in zip(grid, z)]
 
 
+def ball_face(wire, walls, normal, h, radius, spacing):
+    """A face across a hole, cut from the surface the ball leaves (the
+    height a radius-ball lowers each point by, from its distance to the
+    walls), on a fine grid with flat facets so a ridge stays a ridge.
+    None if the hole's edges don't lie on it."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface
+    from OCP.GeomAbs import GeomAbs_Shape
+    from OCP.ShapeFix import ShapeFix_Face
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.gp import gp_Pnt
+    u, v, n = _frame(normal)
+    ring = _wire_points(wire)
+    if len(ring) < 3:
+        return None
+    flat = np.stack([ring @ u, ring @ v], axis=1)
+    lo, hi = flat.min(axis=0) - spacing, flat.max(axis=0) + spacing
+    gu = np.linspace(lo[0], hi[0], max(3, int((hi[0] - lo[0]) / spacing)))
+    gv = np.linspace(lo[1], hi[1], max(3, int((hi[1] - lo[1]) / spacing)))
+    grid = np.array([[a, b, 0.0] for a in gu for b in gv])
+    walls3 = [np.concatenate([np.stack([w @ u, w @ v], axis=1),
+                              np.zeros((len(w), 1))], axis=1) for w in walls]
+    _near, dist = _nearest(grid, walls3)
+    z = h - drop(dist, radius)
+    arr = TColgp_Array2OfPnt(1, len(gu), 1, len(gv))
+    k = 0
+    for i in range(len(gu)):
+        for j in range(len(gv)):
+            q = grid[k][0] * u + grid[k][1] * v + z[k] * n
+            arr.SetValue(i + 1, j + 1, gp_Pnt(*map(float, q)))
+            k += 1
+    fit = GeomAPI_PointsToBSplineSurface(arr, 1, 1, GeomAbs_Shape.GeomAbs_C0,
+                                         1e-6)
+    if not fit.IsDone():
+        return None
+    mk = BRepBuilderAPI_MakeFace(fit.Surface(), wire, True)
+    if not mk.IsDone():
+        return None
+    fix = ShapeFix_Face(mk.Face())
+    fix.Perform()
+    face = fix.Face()
+    if not BRepCheck_Analyzer(face).IsValid():
+        return None
+    return face
+
+
 def _fill(wire, sewn, inside=()):
     """A face across a hole: flat if the hole is flat, otherwise a patch
     through its edges (Rhino's Patch), and through `inside` points."""
@@ -703,8 +750,17 @@ def trimmed_fillet(shape, edges, radius):
     from .geometry import edges_of as _edges
     for w in _wires(holes.GetClosedWires()):
         try:
-            patches.append(_fill(w, sewn, ball_points(
-                w, wall_lines, n, h, r, max(r / 4, step))))
+            face = None
+            from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace as _MF
+            from OCP.BRepLib import BRepLib as _BL
+            _BL.BuildCurves3d_s(w)
+            if not _MF(w, True).IsDone():
+                face = ball_face(w, wall_lines, n, h, r, r / 32)
+            patches.append(face if face is not None else _fill(
+                w, sewn, ball_points(w, wall_lines, n, h, r,
+                                     max(r / 4, step))))
+            if face is not None:
+                notes.append("(cut from the ball's surface)")
             from .geometry import surface_area
             notes.append(f"gap of {len(_edges(w))} edges at {_where(w)} "
                          f"patched, area {surface_area(patches[-1]):.3f}")
