@@ -498,9 +498,19 @@ def trimmed_fillet(shape, edges, radius):
     others = [e for e in edges_of(top) if not any(e.IsSame(p) for p in edges)]
     reach = pushed_out(top, others, n, 0.02 * r)
     bounds = _prism(reach, n, 2 * r, 3 * r)
+    strips = []
     for tops, walls in runs(path, edges, r, step):
         for f in strip(tops, walls, n, r):
-            faces.extend(_faces(boolean_intersection(f, bounds)))
+            strips.extend(_faces(boolean_intersection(f, bounds)))
+    faces.extend(strips)
+    # the faces beside the edges left square, in the fillet's layer,
+    # trimmed where the strips run into them
+    slab = _prism(wide, n, r, 2 * r)
+    for edge in others:
+        for wall in _beside(shape, edge):
+            if wall.IsSame(top):
+                continue
+            faces.extend(_end_face(wall, edge, slab, strips, n, r))
     # 3. sew, and fill what is left the way Rhino's Patch would
     sew = BRepBuilderAPI_Sewing(SEW * r)
     for f in faces:
@@ -508,7 +518,15 @@ def trimmed_fillet(shape, edges, radius):
     sew.Perform()
     sewn = sew.SewedShape()
     holes = ShapeAnalysis_FreeBounds(sewn, SEW * r * 10, False, False)
-    patches = [_fill(w, sewn) for w in _wires(holes.GetClosedWires())]
+    patches, failed = [], 0
+    for w in _wires(holes.GetClosedWires()):
+        try:
+            patches.append(_fill(w, sewn))
+        except Exception:                                   # noqa: BLE001
+            failed += 1
+    if failed:
+        raise GeometryError(f"{failed} gap(s) in the fillet could not be "
+                            f"patched ({len(patches)} were)")
     sew = BRepBuilderAPI_Sewing(SEW * r * 10)
     sew.Add(sewn)
     for f in patches:
@@ -520,8 +538,10 @@ def trimmed_fillet(shape, edges, radius):
         shells.append(exp.Current())
         exp.Next()
     if len(shells) != 1:
-        raise GeometryError(f"the fillet did not close up ({len(shells)} "
-                            f"pieces, {len(patches)} gaps patched)")
+        raise GeometryError(
+            f"the fillet did not close up ({len(shells)} pieces of "
+            f"{[len(_faces(s)) for s in shells]} faces, {len(faces)} faces "
+            f"built, {len(strips)} strips, {len(patches)} gaps patched)")
     from OCP.TopoDS import TopoDS
     solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shells[0])).Solid()
     fix = ShapeFix_Solid(solid)
@@ -533,6 +553,47 @@ def trimmed_fillet(shape, edges, radius):
             f"volume {volume(shape):.3f} -> {volume(out):.3f}, "
             f"{len(patches)} gaps patched]")
     return out
+
+
+def _end_face(wall, edge, slab, strips, normal, r):
+    """The part of a face left square that stays: its slice in the
+    fillet's layer, cut along the strips' ends where they run into it, and
+    kept on the side of the middle of its top edge, low down."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.TopTools import TopTools_ListOfShape
+    from .geometry import boolean_intersection, edges_of, sample_curve
+    part = _faces(boolean_intersection(wall, slab))
+    if not part:
+        return []
+    tools = TopTools_ListOfShape()
+    for s in strips:
+        for e in edges_of(s):
+            d = BRepExtrema_DistShapeShape(e, wall)
+            if d.IsDone() and d.Value() < SEW * r:
+                tools.Append(e)
+    if tools.Extent() == 0:
+        return part
+    args = TopTools_ListOfShape()
+    for f in part:
+        args.Append(f)
+    split = BRepAlgoAPI_Splitter()
+    split.SetArguments(args)
+    split.SetTools(tools)
+    split.Build()
+    if not split.IsDone():
+        raise GeometryError("a face left square could not be trimmed")
+    mid = np.asarray(sample_curve(edge, 3)[1], float) - 0.9 * r * \
+        np.asarray(normal, float)
+    keep = []
+    for f in _faces(split.Shape()):
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+        from OCP.gp import gp_Pnt
+        v = BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, mid))).Vertex()
+        d = BRepExtrema_DistShapeShape(v, f)
+        if d.IsDone() and d.Value() < 1e-6 * max(1.0, r):
+            keep.append(f)
+    return keep or part
 
 
 def _face_normal(face):
