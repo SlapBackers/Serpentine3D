@@ -307,8 +307,8 @@ def trimmed_fillet(shape, edges, radius):
     """`shape` with `edges` filleted at `radius`, trimmed wherever the
     rolling ball cannot fit. GeometryError where it does not apply (see the
     module's docstring) or does not come out clean."""
-    from .geometry import (boolean_difference, is_valid, translate,
-                           volume)
+    from .geometry import (boolean_difference, is_valid, surface_area,
+                           translate, volume)
     edges = list(edges)
     if not edges:
         raise GeometryError("pick the edges to fillet")
@@ -331,6 +331,8 @@ def trimmed_fillet(shape, edges, radius):
         low = occ.to_face(translate(face, tuple(map(float, -r * n))))
         for wire in _wires(low):
             kept.append(swept(wire, low, n, ball))
+    sweeps = [volume(k) for k in kept[1:]]
+    first = volume(kept[0])
     kept = _fuse(kept)
     layer = _prism(wide, n, r, r + ball)
     cut = boolean_difference(layer, kept)
@@ -339,6 +341,11 @@ def trimmed_fillet(shape, edges, radius):
         raise GeometryError(
             "the trimmed fillet did not come out clean "
             f"[valid {is_valid(out)}, volume {volume(shape):.3f} -> "
-            f"{volume(out):.3f}; kept valid {is_valid(kept)}, cut valid "
+            f"{volume(out):.3f}; kept valid {is_valid(kept)} volume "
+            f"{volume(kept):.3f} (shrunk prism {first:.3f}, sweeps "
+            f"{[round(s, 3) for s in sweeps]}); layer {volume(layer):.3f}; "
+            f"top area {surface_area(top):.3f}, widened "
+            f"{[round(surface_area(f), 3) for f in wide]}, shrunk "
+            f"{[round(surface_area(f), 3) for f in path]}; cut valid "
             f"{is_valid(cut)} volume {volume(cut):.3f}]")
     return _unified(out)
