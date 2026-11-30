@@ -32,8 +32,7 @@ import numpy as np
 from .geometry import GeometryError
 
 _SQUARE = 1e-3          # how far from square to the top a wall may be
-EDGE_SHIFT = 1.25e-3    # of the radius: 0.01 mm at 8 mm
-OVERLAP = 0.02          # of the radius: how far the swept disc reaches in
+SEW = 1e-4             # of the radius: how close edges must be to be sewn
 
 
 def _beside(shape, edge):
@@ -286,95 +285,6 @@ def shrunk(faces, radius):
     return out
 
 
-def _half_disc(at, out, up, r):
-    """The half disc of radius r standing at `at`, on the `out` side, with
-    a strip reaching a little back inward: its flat side would otherwise
-    lie exactly on the side of the shrunk top's prism, and two faces lying
-    on each other are what a union handles worst."""
-    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
-                                    BRepBuilderAPI_MakeFace,
-                                    BRepBuilderAPI_MakeWire)
-    from OCP.GC import GC_MakeArcOfCircle, GC_MakeSegment
-    from OCP.gp import gp_Pnt
-    P = (lambda v: gp_Pnt(*map(float, v)))
-    top, side, bottom = at + r * up, at + r * out, at - r * up
-    back = -OVERLAP * r * out
-    edges = [
-        GC_MakeArcOfCircle(P(bottom), P(side), P(top)).Value(),
-        GC_MakeSegment(P(top), P(top + back)).Value(),
-        GC_MakeSegment(P(top + back), P(bottom + back)).Value(),
-        GC_MakeSegment(P(bottom + back), P(bottom)).Value(),
-    ]
-    wire = BRepBuilderAPI_MakeWire()
-    for c in edges:
-        wire.Add(BRepBuilderAPI_MakeEdge(c).Edge())
-    return wire.Wire()
-
-
-def _path(face, shift, samples=24):
-    """Each loop of a face rebuilt edge by edge, `shift` along the way:
-    edges that come out of a 2D offset can lack the 3D curve a sweep
-    reads, so each is sampled through the face and laid again. A corner
-    between two edges stays a corner."""
-    from OCP.BRepAdaptor import BRepAdaptor_Curve
-    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
-                                    BRepBuilderAPI_MakeWire)
-    from OCP.BRepTools import BRepTools_WireExplorer
-    from OCP.GeomAPI import GeomAPI_PointsToBSpline
-    from OCP.TColgp import TColgp_Array1OfPnt
-    from OCP.TopAbs import TopAbs_Orientation
-    from OCP.gp import gp_Pnt
-    shift = np.asarray(shift, float)
-    out = []
-    for wire in _wires(face):
-        loop = BRepBuilderAPI_MakeWire()
-        walk = BRepTools_WireExplorer(wire, face)
-        while walk.More():
-            edge = walk.Current()
-            c = BRepAdaptor_Curve(edge, face)
-            us = np.linspace(c.FirstParameter(), c.LastParameter(), samples)
-            pts = [c.Value(float(u)) for u in us]
-            pts = np.array([[p.X(), p.Y(), p.Z()] for p in pts]) + shift
-            if edge.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
-                pts = pts[::-1]
-            if np.linalg.norm(pts[-1] - pts[0]) < 1e-6 and \
-                    np.ptp(pts, axis=0).max() < 1e-6:
-                walk.Next()
-                continue
-            arr = TColgp_Array1OfPnt(1, len(pts))
-            for i, q in enumerate(pts):
-                arr.SetValue(i + 1, gp_Pnt(*map(float, q)))
-            curve = GeomAPI_PointsToBSpline(arr, 3, 5).Curve()
-            loop.Add(BRepBuilderAPI_MakeEdge(curve).Edge())
-            walk.Next()
-        if loop.IsDone():
-            out.append(loop.Wire())
-    return out
-
-
-def swept(wire, face, normal, r, down=0.0):
-    """The half disc swept along a loop of the shrunk top, outward."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_TransitionMode
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
-    from OCP.gp import gp_Dir
-    n = np.asarray(normal, float)
-    p, t = _start(wire)
-    out = np.cross(t, n)
-    out /= np.linalg.norm(out)
-    if _inside(face, p + down * n + 1e-4 * r * out):
-        out = -out
-    pipe = BRepOffsetAPI_MakePipeShell(wire)
-    pipe.SetMode(gp_Dir(*map(float, n)))
-    pipe.SetTransitionMode(
-        BRepBuilderAPI_TransitionMode.BRepBuilderAPI_RoundCorner)
-    pipe.Add(_half_disc(p, out, n, r), False, False)
-    pipe.Build()
-    if not pipe.IsDone():
-        raise GeometryError("the ball's path could not be swept")
-    pipe.MakeSolid()
-    return _outward(pipe.Shape())
-
-
 def _prism(faces, normal, below, height):
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
     from OCP.gp import gp_Vec
@@ -388,12 +298,178 @@ def _prism(faces, normal, below, height):
     return _fuse(out)
 
 
+
+
+# --- rails and profiles (the user's Rhino method) ---------------------------
+
+def _plane_face(point, normal):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+    return BRepBuilderAPI_MakeFace(
+        gp_Pln(gp_Pnt(*map(float, point)), gp_Dir(*map(float, normal)))
+    ).Face()
+
+
+def below(shape, normal, level):
+    """The part of `shape` below the plane `level` along `normal`: a flat
+    cut straight across the walls, which booleans handle well."""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeHalfSpace
+    from OCP.gp import gp_Pnt
+    from .geometry import boolean_intersection
+    n = np.asarray(normal, float)
+    origin = level * n
+    half = BRepPrimAPI_MakeHalfSpace(
+        _plane_face(origin, n), gp_Pnt(*map(float, origin - n))).Solid()
+    return boolean_intersection(shape, half)
+
+
+def _sample_loop(face, step):
+    """Points along each loop of a flat face, `step` apart, in order."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GCPnts import GCPnts_UniformAbscissa
+    from OCP.TopAbs import TopAbs_Orientation
+    loops = []
+    for wire in _wires(face):
+        pts = []
+        walk = BRepTools_WireExplorer(wire, face)
+        while walk.More():
+            edge = walk.Current()
+            c = BRepAdaptor_Curve(edge, face)
+            ua = GCPnts_UniformAbscissa(c, float(step))
+            if ua.IsDone() and ua.NbPoints() >= 2:
+                us = [ua.Parameter(i) for i in range(1, ua.NbPoints() + 1)]
+            else:
+                us = [c.FirstParameter(), c.LastParameter()]
+            seg = [c.Value(float(u)) for u in us]
+            seg = np.array([[q.X(), q.Y(), q.Z()] for q in seg])
+            if edge.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+                seg = seg[::-1]
+            pts.extend(seg[:-1])
+            walk.Next()
+        if len(pts) >= 3:
+            loops.append(np.asarray(pts))
+    return loops
+
+
+def _nearest(points, polylines):
+    """For each point, (nearest point on the polylines, its distance)."""
+    segs = np.concatenate([np.stack([p[:-1], p[1:]], axis=1)
+                           for p in polylines])
+    a, d = segs[:, 0], segs[:, 1] - segs[:, 0]
+    dd = np.maximum((d * d).sum(axis=1), 1e-30)
+    near = np.empty_like(points)
+    dist = np.empty(len(points))
+    for s in range(0, len(points), 2000):
+        q = points[s:s + 2000, None, :]
+        t = np.clip(((q - a) * d).sum(axis=2) / dd, 0, 1)
+        on = a + t[..., None] * d
+        gap = np.sqrt(((q - on) ** 2).sum(axis=2))
+        k = gap.argmin(axis=1)
+        near[s:s + 2000] = on[np.arange(len(k)), k]
+        dist[s:s + 2000] = gap[np.arange(len(k)), k]
+    return near, dist
+
+
+def runs(path, edges, radius, step):
+    """The stretches of the top rail where the ball touches a picked wall,
+    each as (top points, wall points) at the top's height: a stretch ends
+    where the rail turns a corner (the ball jumps to another part of the
+    wall) or leaves the picked walls."""
+    from .geometry import sample_curve
+    walls = []
+    for e in edges:
+        from . import occ
+        length = float(occ.linear_properties(e).Mass())
+        walls.append(np.asarray(sample_curve(e, max(8, int(length / step
+                                                            * 4))), float))
+    out = []
+    for face in path:
+        for loop in _sample_loop(face, step):
+            near, dist = _nearest(loop, walls)
+            on = np.abs(dist - radius) < 0.05 * radius
+            # start the walk where the loop is off the walls, if anywhere,
+            # so no stretch is split by where the loop happens to begin
+            if not on.all():
+                k = int(np.argmin(on))
+                loop, near, on = (np.roll(loop, -k, 0), np.roll(near, -k, 0),
+                                  np.roll(on, -k))
+            stretch = []
+            for i in range(len(loop) + (1 if on.all() else 0)):
+                j = i % len(loop)
+                jump = (stretch and np.linalg.norm(near[j] - stretch[-1][1])
+                        > 3 * np.linalg.norm(loop[j] - stretch[-1][0]) + step)
+                if not on[j] or jump:
+                    if len(stretch) >= 3:
+                        out.append(stretch)
+                    stretch = []
+                    if not on[j]:
+                        continue
+                stretch.append((loop[j], near[j]))
+            if len(stretch) >= 3:
+                out.append(stretch)
+    return [(np.array([s[0] for s in st]), np.array([s[1] for s in st]))
+            for st in out]
+
+
+def strip(tops, walls, normal, radius):
+    """The fillet along one stretch: a quarter circle from the top rail
+    down to the wall, a radius below, at every point, lofted into one
+    face."""
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge,
+                                    BRepBuilderAPI_MakeWire)
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+    from OCP.GC import GC_MakeArcOfCircle
+    from OCP.gp import gp_Pnt
+    n = np.asarray(normal, float)
+    loft = BRepOffsetAPI_ThruSections(False, False, 1e-6)
+    loft.CheckCompatibility(False)
+    for top, wall in zip(tops, walls):
+        centre = top - radius * n
+        low = wall - radius * n
+        a = (top - centre) / np.linalg.norm(top - centre)
+        b = (low - centre) / np.linalg.norm(low - centre)
+        mid = centre + radius * (a + b) / np.linalg.norm(a + b)
+        arc = GC_MakeArcOfCircle(*(gp_Pnt(*map(float, q))
+                                   for q in (top, mid, low))).Value()
+        loft.AddWire(BRepBuilderAPI_MakeWire(
+            BRepBuilderAPI_MakeEdge(arc).Edge()).Wire())
+    loft.Build()
+    if not loft.IsDone():
+        raise GeometryError("a stretch of the fillet could not be lofted")
+    return _faces(loft.Shape())
+
+
+def _fill(wire, sewn):
+    """A face across a hole: flat if the hole is flat, otherwise a patch
+    through its edges (Rhino's Patch)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeFilling
+    from OCP.GeomAbs import GeomAbs_Shape
+    from .geometry import edges_of
+    flat = BRepBuilderAPI_MakeFace(wire, True)
+    if flat.IsDone():
+        return flat.Face()
+    patch = BRepOffsetAPI_MakeFilling()
+    for edge in edges_of(wire):
+        patch.Add(edge, GeomAbs_Shape.GeomAbs_C0)
+    patch.Build()
+    if not patch.IsDone():
+        raise GeometryError("a gap in the fillet could not be patched")
+    return _faces(patch.Shape())[0]
+
+
 def trimmed_fillet(shape, edges, radius):
     """`shape` with `edges` filleted at `radius`, trimmed wherever the
     rolling ball cannot fit. GeometryError where it does not apply (see the
     module's docstring) or does not come out clean."""
-    from .geometry import (boolean_difference, is_valid, surface_area,
-                           translate, volume)
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeSolid,
+                                    BRepBuilderAPI_Sewing)
+    from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
+    from OCP.ShapeFix import ShapeFix_Solid
+    from . import occ
+    from .geometry import (boolean_intersection, edges_of, is_valid,
+                           volume)
     edges = list(edges)
     if not edges:
         raise GeometryError("pick the edges to fillet")
@@ -402,33 +478,63 @@ def trimmed_fillet(shape, edges, radius):
     top, n = top_of(shape, edges)
     n = np.asarray(n, float) / np.linalg.norm(n)
     r = radius
-    ball = r * (1 + EDGE_SHIFT)
+    centre = np.asarray(_start(_wires(top)[0])[0], float)
+    h = float(centre @ n)
+    step = r / 8
+    # 1. the rails: where the ball's centre can go, seen from above
     wide = pushed_out(top, edges, n, 3 * r)
     path = shrunk(wide, r)
     if not path:
         raise GeometryError("the face is narrower than twice the radius "
                             "everywhere")
-    # what the ball keeps: the shrunk top, from below its centre to above
-    # the top, and the half disc along its outline, a radius down
-    kept = [_prism(path, n, 2 * r, 2 * r + ball + r)]
-    for face in path:
-        for wire in _path(face, -r * n):
-            kept.append(swept(wire, face, n, ball, down=r))
-    sweeps = [volume(k) for k in kept[1:]]
-    first = volume(kept[0])
-    kept = _fuse(kept)
-    layer = _prism(wide, n, r, r + ball)
-    cut = boolean_difference(layer, kept)
-    out = boolean_difference(shape, cut)
-    if not is_valid(out) or volume(out) >= volume(shape) - 1e-9:
+    # 2. the easy faces: below the fillet, the shrunk top, the strips
+    lower = below(shape, n, h - r)
+    faces = [f for f in _faces(lower)
+             if not (_flat(f) and abs(float(_start(_wires(f)[0])[0] @ n)
+                                      - (h - r)) < 1e-6 * max(1, abs(h))
+                     and abs(float(np.dot(_face_normal(f), n))) > 0.999)]
+    for f in path:
+        faces.extend(_faces(boolean_intersection(f, top)))
+    others = [e for e in edges_of(top) if not any(e.IsSame(p) for p in edges)]
+    reach = pushed_out(top, others, n, 0.02 * r)
+    bounds = _prism(reach, n, 2 * r, 3 * r)
+    for tops, walls in runs(path, edges, r, step):
+        for f in strip(tops, walls, n, r):
+            faces.extend(_faces(boolean_intersection(f, bounds)))
+    # 3. sew, and fill what is left the way Rhino's Patch would
+    sew = BRepBuilderAPI_Sewing(SEW * r)
+    for f in faces:
+        sew.Add(f)
+    sew.Perform()
+    sewn = sew.SewedShape()
+    holes = ShapeAnalysis_FreeBounds(sewn, SEW * r * 10, False, False)
+    patches = [_fill(w, sewn) for w in _wires(holes.GetClosedWires())]
+    sew = BRepBuilderAPI_Sewing(SEW * r * 10)
+    sew.Add(sewn)
+    for f in patches:
+        sew.Add(f)
+    sew.Perform()
+    shells = []
+    exp = occ.TopExp_Explorer(sew.SewedShape(), occ.SHELL)
+    while exp.More():
+        shells.append(exp.Current())
+        exp.Next()
+    if len(shells) != 1:
+        raise GeometryError(f"the fillet did not close up ({len(shells)} "
+                            f"pieces, {len(patches)} gaps patched)")
+    from OCP.TopoDS import TopoDS
+    solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shells[0])).Solid()
+    fix = ShapeFix_Solid(solid)
+    fix.Perform()
+    out = _outward(fix.Solid())
+    if not is_valid(out) or not (0 < volume(out) < volume(shape)):
         raise GeometryError(
-            "the trimmed fillet did not come out clean "
-            f"[valid {is_valid(out)}, volume {volume(shape):.3f} -> "
-            f"{volume(out):.3f}; kept valid {is_valid(kept)} volume "
-            f"{volume(kept):.3f} (shrunk prism {first:.3f}, sweeps "
-            f"{[round(s, 3) for s in sweeps]}); layer {volume(layer):.3f}; "
-            f"top area {surface_area(top):.3f}, widened "
-            f"{[round(surface_area(f), 3) for f in wide]}, shrunk "
-            f"{[round(surface_area(f), 3) for f in path]}; cut valid "
-            f"{is_valid(cut)} volume {volume(cut):.3f}]")
-    return _unified(out)
+            f"the fillet did not come out clean [valid {is_valid(out)}, "
+            f"volume {volume(shape):.3f} -> {volume(out):.3f}, "
+            f"{len(patches)} gaps patched]")
+    return out
+
+
+def _face_normal(face):
+    from .geometry import face_normal
+    return np.asarray(face_normal(face), float)
