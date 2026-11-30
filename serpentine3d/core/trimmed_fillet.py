@@ -284,6 +284,7 @@ def shrunk(faces, radius):
     from .geometry import surface_area
     out = []
     for face in faces:
+        face = _polygonal(face, radius / 16)
         mk = BRepOffsetAPI_MakeOffset(face, GeomAbs_JoinType.GeomAbs_Arc)
         mk.Perform(-radius)
         if not mk.IsDone():
@@ -315,6 +316,32 @@ def shrunk(faces, radius):
         if key not in [k for k, _f in unique]:
             unique.append((key, f))
     return [f for _k, f in unique]
+
+
+def _polygonal(face, step):
+    """A flat face with its outline replaced by straight chords `step`
+    long. The kernel's 2D offset leaves cusps on a spline that bends
+    tighter than the offset; on lines and arcs it trims them."""
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeFace,
+                                    BRepBuilderAPI_MakePolygon)
+    from OCP.gp import gp_Pnt
+    from .geometry import boolean_difference, surface_area
+    loops = []
+    for pts in _sample_loop(face, step):
+        poly = BRepBuilderAPI_MakePolygon()
+        for q in pts:
+            poly.Add(gp_Pnt(*map(float, q)))
+        poly.Close()
+        mk = BRepBuilderAPI_MakeFace(poly.Wire(), True)
+        if mk.IsDone():
+            loops.append(mk.Face())
+    if not loops:
+        return face
+    loops.sort(key=surface_area, reverse=True)
+    out = loops[0]
+    for hole in loops[1:]:
+        out = _faces(boolean_difference(out, hole))[0]
+    return out
 
 
 def _prism(faces, normal, below, height):
