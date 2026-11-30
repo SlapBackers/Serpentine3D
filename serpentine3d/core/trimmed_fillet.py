@@ -374,7 +374,7 @@ def _nearest(points, polylines):
     return near, dist
 
 
-def runs(path, edges, radius, step):
+def runs(path, edges, radius, step, notes=None):
     """The stretches of the top rail where the ball touches a picked wall,
     each as (top points, wall points) at the top's height: a stretch ends
     where the rail turns a corner (the ball jumps to another part of the
@@ -391,6 +391,10 @@ def runs(path, edges, radius, step):
         for loop in _sample_loop(face, step):
             near, dist = _nearest(loop, walls)
             on = np.abs(dist - radius) < 0.05 * radius
+            if notes is not None:
+                notes.append(f"loop of {len(loop)} points, {int(on.sum())} "
+                             f"on a wall, distances {dist.min():.3f}.."
+                             f"{dist.max():.3f}")
             # start the walk where the loop is off the walls, if anywhere,
             # so no stretch is split by where the loop happens to begin
             if not on.all():
@@ -505,9 +509,15 @@ def trimmed_fillet(shape, edges, radius):
     reach = pushed_out(top, others, n, 0.02 * r)
     bounds = _prism(reach, n, 2 * r, 3 * r)
     strips = []
-    for tops, walls in runs(path, edges, r, step):
+    found = runs(path, edges, r, step, notes)
+    notes.append(f"{len(found)} stretch(es) of "
+                 f"{[len(tp) for tp, _w in found]} points")
+    for tops, walls in found:
         for f in strip(tops, walls, n, r):
-            strips.extend(_faces(boolean_intersection(f, bounds)))
+            clipped = _faces(boolean_intersection(f, bounds))
+            if not clipped:
+                notes.append("a strip was clipped away")
+            strips.extend(clipped)
     faces.extend(strips)
     notes.append(f"top {n.round(3).tolist()}, {len(path)} centre region(s), "
                  f"{len(strips)} strip face(s)")
