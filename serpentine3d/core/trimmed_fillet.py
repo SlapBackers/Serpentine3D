@@ -280,12 +280,9 @@ def trimmed_fillet(shape, edges, radius, step=None):
     rolling ball cannot fit. See the module's docstring for where it
     applies; GeometryError elsewhere."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
-    from OCP.GeomAbs import GeomAbs_JoinType
     from OCP.gp import gp_Vec
-    from .geometry import (bbox, boolean_difference, boolean_intersection,
-                           is_valid, translate, volume)
+    from .geometry import bbox, boolean_difference, is_valid, volume
     edges = list(edges)
     if not edges:
         raise GeometryError("pick the edges to fillet")
@@ -299,25 +296,7 @@ def trimmed_fillet(shape, edges, radius, step=None):
     tall = 4 * radius + float(np.ptp(np.asarray(bbox(shape)), axis=0).max())
     cutter = _outward(BRepPrimAPI_MakePrism(
         face, gp_Vec(*map(float, n * tall))).Shape())
-    # only over the top itself, a little wider, and from a radius below it
-    from OCP.BRepTools import BRepTools
-    from . import occ
-    outer = BRepTools.OuterWire_s(occ.to_face(top))
-    grown = BRepOffsetAPI_MakeOffset(outer, GeomAbs_JoinType.GeomAbs_Arc)
-    grown.Perform(2 * (gu[1] - gu[0]))
-    wires = []
-    exp = occ.TopExp_Explorer(grown.Shape(), occ.WIRE)
-    while exp.More():
-        wires.append(occ.to_wire(exp.Current()))
-        exp.Next()
-    if not wires:
-        raise GeometryError("the top's outline could not be widened")
-    base = BRepBuilderAPI_MakeFace(wires[0], True).Face()
-    base = translate(base, tuple(map(float, -(radius * 1.5) * n)))
-    reach = _outward(BRepPrimAPI_MakePrism(
-        base, gp_Vec(*map(float, n * (radius * 1.5 + tall)))).Shape())
     first = cutter
-    cutter = boolean_intersection(cutter, reach)
     out = boolean_difference(shape, cutter)
     if not is_valid(out) or volume(out) >= volume(shape) - 1e-9:
         def say(s):
@@ -327,8 +306,7 @@ def trimmed_fillet(shape, edges, radius, step=None):
                 return f"unreadable ({exc})"
         raise GeometryError(
             "the trimmed fillet did not come out clean "
-            f"[surface {len(gu)}x{len(gv)}; cutter: {say(first)}; reach: "
-            f"{say(reach)}; cutter there: {say(cutter)}; shape: "
+            f"[surface {len(gu)}x{len(gv)}; cutter: {say(first)}; shape: "
             f"{say(shape)}; result: {say(out)}]")
     return out
 
