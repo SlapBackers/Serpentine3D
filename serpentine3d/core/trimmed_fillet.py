@@ -162,7 +162,9 @@ def _inside(face, point) -> bool:
     from OCP.BRepClass import BRepClass_FaceClassifier
     from OCP.TopAbs import TopAbs_State
     from OCP.gp import gp_Pnt
-    c = BRepClass_FaceClassifier(face, gp_Pnt(*map(float, point)), 1e-7)
+    from . import occ
+    c = BRepClass_FaceClassifier(occ.to_face(face),
+                                 gp_Pnt(*map(float, point)), 1e-7)
     return c.State() == TopAbs_State.TopAbs_IN
 
 
@@ -325,7 +327,8 @@ def trimmed_fillet(shape, edges, radius):
     # the top, and the half disc along its outline, a radius down
     kept = [_prism(path, n, 2 * r, 2 * r + ball + r)]
     for face in path:
-        low = translate(face, tuple(map(float, -r * n)))
+        from . import occ
+        low = occ.to_face(translate(face, tuple(map(float, -r * n))))
         for wire in _wires(low):
             kept.append(swept(wire, low, n, ball))
     kept = _fuse(kept)
