@@ -39,7 +39,7 @@ def _beside(shape, edge):
     TopExp.MapShapesAndAncestors_s(shape, occ.EDGE, occ.FACE, amap)
     for i in range(1, amap.Extent() + 1):
         if amap.FindKey(i).IsSame(edge):
-            return list(amap.FindFromIndex(i))
+            return [occ.to_face(f) for f in amap.FindFromIndex(i)]
     return []
 
 
