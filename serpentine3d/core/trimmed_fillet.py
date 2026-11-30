@@ -514,7 +514,7 @@ def trimmed_fillet(shape, edges, radius):
                  f"{[len(tp) for tp, _w in found]} points")
     for tops, walls in found:
         for f in strip(tops, walls, n, r):
-            clipped = _faces(boolean_intersection(f, bounds))
+            clipped = _clip(f, bounds)
             if not clipped:
                 notes.append("a strip was clipped away")
             strips.extend(clipped)
@@ -623,6 +623,34 @@ def _end_face(wall, edge, slab, strips, normal, r, notes=None):
         notes.append(f"end split into {len(_faces(split.Shape()))}, kept "
                      f"{len(keep)}")
     return keep or part
+
+
+def _clip(face, solid):
+    """The pieces of a face inside a solid: split along the solid's faces,
+    then kept by where their middles fall."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_State
+    from OCP.TopTools import TopTools_ListOfShape
+    from OCP.gp import gp_Pnt
+    from . import occ
+    from .geometry import pnt_tuple
+    args, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+    args.Append(face)
+    tools.Append(solid)
+    split = BRepAlgoAPI_Splitter()
+    split.SetArguments(args)
+    split.SetTools(tools)
+    split.Build()
+    if not split.IsDone():
+        raise GeometryError("a strip of the fillet could not be trimmed")
+    keep = []
+    for piece in _faces(split.Shape()):
+        mid = occ.surface_properties(piece).CentreOfMass()
+        c = BRepClass3d_SolidClassifier(solid, mid, 1e-7)
+        if c.State() == TopAbs_State.TopAbs_IN:
+            keep.append(piece)
+    return keep
 
 
 def _face_normal(face):
