@@ -2,18 +2,170 @@
 
 ## Unreleased
 
+### Added
+
+- **Anaglyph stereo, for red/cyan 3D glasses** (#132). `Stereo` (or
+  *Anaglyph Stereo* in the View menu or a pane's own menu) draws the pane
+  once per eye and lays the two over each other, red for the left eye. The
+  eyes look the same way with their frustums shifted, so the target sits on
+  the screen, nearer parts come out of it and nothing gains a vertical
+  offset; parallel views work too. `Stereo Separation` sets how far apart
+  the eyes stand, as a percentage of the distance to the target (3% to
+  start), and `Stereo Colours` picks Dubois (the default, least ghosting),
+  HalfColour, Colour or Grey. Both are kept between sessions; the lens is
+  `Camera Lens`. It is drawn in software from the ordinary frame, so any
+  graphics card that runs Serpentine can show it. Technical display stays
+  flat.
+- **The lens and sensor are kept between sessions** (#132). The last ones
+  `Camera Lens` and `Camera Sensor` set are what every pane opens with, and
+  a pane still opens showing as much as it always did, so a long lens
+  doesn't start the app zoomed in.
+
 ### Changed
 
 - **The Windows installer is signed**, with a certificate from SignPath
   Foundation, so Windows shows a verified publisher instead of an unknown one.
   Every signature is approved by hand; the
   [code signing policy](docs/code-signing-policy.md) says what is signed and
-  by whom. The installer also opens with a page on what Serpentine3D sends
-  anywhere (the update check, and the assistant once you set it up) and how
-  to turn the update check off.
+  by whom.
 
 ### Fixed
 
+- **The delete key on a Mac deletes what is selected** (#210). That key
+  is Backspace to Qt, and only the Delete key (fn+delete there) deleted
+  anything, so Mac users had to type `delete`. Backspace now deletes too,
+  on every system, as in Rhino: from a viewport, or from an empty command
+  line as Delete does. With text typed it still edits the text, and while
+  you type a distance into a gumball drag it takes back a digit. Settings
+  saved before get the key as well, unless Backspace was bound to
+  something else. Contributed by SlapBackers (#211).
+
+## 0.13.3 (2026-12-01)
+
+### Added
+
+- **Sums and mixed units wherever a number is typed.** A length, point,
+  angle or count takes `+ - * /`, brackets, `pi` and `sqrt()`, and a length
+  mixes units: `25/2`, `2cm+5mm`, `3'6"+2"`, `10+5,20/2`, `20/2<90/2`.
+- **Options typed as `name=value`, and remembered.** At a prompt with
+  options, `r=4/2`, `t=No` or `BothSides=Yes` sets one in a step, names and
+  values shortened as far as they stay clear, and at a radius prompt `d=20`
+  or `r=2cm+5mm` answers it. An option opens on the value it was last left
+  on, Diameter or Radius included, for as long as the window (or a script's
+  Document) runs; Move and Copy's Vertical still opens on No. Clicking a
+  number option's chip, such as Fillet's Radius or Curve's Degree, puts
+  `Radius=2` in the command line with the number ready to type over.
+  Contributed by LCmaster (#194).
+- **Offset both ways, with the ends closed.** Offset's BothSides makes a
+  curve on each side at once, and Cap closes the ends of an open curve's
+  offset with a line (Flat) or a half circle (Round), so a centreline
+  becomes a wall outline or a slot in one step. A single straight line
+  offsets now too, on any construction plane. Contributed by LCmaster
+  (#206).
+- **Copy=Yes on Rotate, Scale and Orient.** Rotate, Rotate3D, Scale,
+  Scale1D, Scale2D, ScaleNU, Orient and Orient3Pt take `Copy=Yes` at any
+  prompt: the original stays where it was and the transformed copy is
+  selected, on a sheet too for Rotate and Scale. Copy opens on No every
+  time, as Move's Vertical does, and isn't offered for a held face or edge,
+  which is turned or scaled where it is. Contributed by LCmaster (#205).
+- **Chamfer inside a polyline, and every corner at once.** Chamfer bevels
+  a corner between two segments of one polyline or rectangle, picked by
+  clicking each side of it, with one distance or two (`2,4`); Trim=No adds
+  the bevel and leaves the curves as they were. `chamfercorners` bevels
+  every corner of a polyline in one go. Chamfer has a button beside Fillet,
+  and a solid or a held edge given to it is chamfered as ChamferEdge would.
+  Contributed by LCmaster (#204).
+- **Polygon.** `polygon` (`pg`) draws a regular polygon from its centre,
+  to a corner (Inscribed) or to the middle of a side (Circumscribed), from
+  one side's two ends (Edge), or as a star with a second radius (Star).
+  NumSides opens on the count last used, and it draws on any construction
+  plane and on sheets. It has a button beside Rectangle. Contributed by
+  LCmaster (#203).
+- **A Linux AppImage for 64-bit ARM** (#144, #177):
+  `Serpentine3D-aarch64.AppImage`, for ARM computers running Ubuntu 24.04,
+  Debian 13, Fedora 40 or newer (Qt for Python's ARM build needs glibc
+  2.39), E57 point clouds included. The update check offers the AppImage
+  built for your machine, so neither kind is pointed at the other's.
+
+### Changed
+
+- **Mirror asks about the original with its Copy option.** `Copy=Yes`
+  (the default) keeps the original, `Copy=No` mirrors in place, and it is
+  set while picking, so the mirror line finishes the command instead of a
+  "Keep original?" question after it. A script that still answers that
+  question gets an unused-input error after the mirror is made (#205).
+
+### Fixed
+
+- **Chamfer between two curves keeps the sides you clicked.** Lines that
+  stop short of their corner are carried to it first, as Fillet does, and
+  crossing lines keep the arms clicked instead of their far ends as well
+  (#204).
+- **Show leaves what was selected selected** (#199). Hiding something to
+  get at what is behind it, picking that, then running `show` is how you
+  find one curve in a big model, but `show` let go of the pick, as every
+  command that changes the model does when it ends. It now hands back what
+  was selected when it ran. Contributed by SlapBackers (#200).
+- **Unlock, Unisolate and ShowInDetail leave what was selected selected
+  too, and all four keep a held face or edge.** Locking what is in the way,
+  isolating a few objects or hiding some in a detail, then picking one and
+  bringing the rest back let go of the pick the same way, and `show` still
+  let go of a face or edge held on its own. `unlockall` (`unlock`),
+  `unisolate`, `showindetail` and `show` now hand back whatever was
+  selected or held when they ran.
+
+## 0.13.2 (2026-11-30)
+
+### Added
+
+- **A Gumball switch on the bar under the command line**, beside Grid and
+  Ortho. The Gumball could only be turned off and on with the `gumball`
+  command; the button shows whether it is on, switches it in every pane,
+  keeps its alignment, and follows the command. Contributed by LCmaster
+  (#190).
+
+### Changed
+
+- **The Windows installer opens with a page on what Serpentine3D sends
+  anywhere** (the update check, and the assistant once you set it up) and
+  how to turn the update check off.
+- **Fillet rounds a corner inside a rectangle or polyline.** A rectangle,
+  a star or a joined polyline is one curve, so clicking two of its sides
+  picked the same curve twice, and Fillet stopped at "A curve cannot be
+  filleted with itself" until the shape was exploded. Clicking two sides
+  that meet now rounds that corner in place and keeps the curve whole
+  (closed if it was), one corner after another; with Trim=No only the arc
+  is added. Two sides that don't meet say so. Contributed by LCmaster
+  (#192).
+- **A typed size holds while you aim and click.** A length typed at a
+  point prompt (`20`, `20mm`, `2in`, `3'6"`) showed in the preview only
+  until the mouse moved, and a click in a viewport took the cursor's
+  distance instead. Now the preview, the rubber band and its readout keep
+  the typed size while the cursor aims it, and a click commits it, as
+  Enter does: a radius, a line's length, a rectangle's first side or
+  width, a height. Every prompt that asks for a radius also takes
+  Diameter, and Radius again. Contributed by LCmaster (#191).
+
+### Fixed
+
+- **A curved surface's isocurves are drawn whole** (#168). They were
+  broken into dashes wherever the surface dipped away from the eye, as a
+  Sweep2 surface does seen from above: the flat triangles a surface is
+  shaded with stand in front of the exact surface there, and hid the line
+  everywhere but near their corners. Each isocurve point now also knows
+  where the triangle under it is, and is drawn at whichever is nearer the
+  eye, so the line keeps the surface's shape and is never hidden by its
+  own face.
+- **A curved surface stays smooth, seen whole or zoomed in (#168).** A
+  surface is drawn from a mesh made once, at 0.2% of its object's size, so
+  its shaded outline was a polygon a pixel or more off the curve, with
+  corners you could see even seen whole. A view that has stopped moving
+  now meshes the faces it is looking at again, finely enough that none
+  strays more than half a pixel, and lets them go when you zoom back out.
+  Only faces that would look different are redone: a flat face with
+  straight edges never is, nor a small round already meshed finer than it
+  needs. Only that view pays for it; the other views, exports and prints
+  keep the mesh they had.
 - **A face pushed on a surface stays on it** (#176). Push/pull adds to a
   solid or carves into it, and a surface has no inside: pushing a face in
   carved away the face itself, so three flat surfaces joined into one lost
@@ -39,6 +191,19 @@
   flat by where it lies. A flat freeform face is rebuilt as a plane over
   the same outline when it is pushed, pulled, slid, tilted or tapered,
   and the Gumball holds it as flat, with every handle a flat face has.
+- **Enter in a viewport answers the running command** (#187). Picking
+  objects is clicking in a viewport, which gives it the keyboard, and the
+  Enter that should end the picking was dropped there: Move, Copy, Rotate
+  and the rest kept asking for objects until you clicked back into the
+  command line or right-clicked. Enter now answers the prompt wherever it
+  is pressed, with anything typed in the command line, as it does there.
+  Contributed by SlapBackers (#188).
+- **Fillet rounds the corner it is asked for, and leaves nothing behind.**
+  Two curves that meet at both ends, such as a half circle and its
+  diameter, as one curve or two, were rounded at whichever end the fillet
+  came to first, often the far one, and the shape came out open and torn
+  while the command said it had filleted it. A radius as long as a side
+  used the side up but left a zero-length piece of it in the curve.
 
 ## 0.13.1 (2026-11-17)
 

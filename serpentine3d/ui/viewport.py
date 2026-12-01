@@ -34,7 +34,9 @@ from ..utils.math3d import (ANCHOR_NEAR, normalize,
                             ray_line_parameter, ray_plane, ray_plane_any,
                             ray_triangle_hits)
 from . import gpu_share, theme
+from . import stereo as _stereo
 from .camera import (
+    SENSORS,
     STANDARD_VIEWS,
     Camera,
     ViewHistory,
@@ -363,6 +365,37 @@ out vec4 frag;
 void main() { frag = uColor; }
 """
 
+# An isocurve's points lie on the exact surface, and each carries how far
+# it is, along the normal, to the plane of the flat triangle drawn there.
+# Where the surface dips away from the eye that triangle stands in front of
+# the point and hid the line in dashes (#168), so each point is drawn at
+# whichever end is nearer the eye: on the surface, or on its triangle,
+# which the face's push back lets the line win. Seen square on, the two
+# are the same spot on screen, so the line keeps the surface's shape. It
+# comes nearer again by the gap between them, so a piece of line crossing
+# from one triangle to the next keeps clear of the crease; nothing further
+# behind than that shows through.
+ISO_VERT = """
+#version 330 core
+layout(location=0) in vec3 pos;
+layout(location=1) in vec3 lift;
+uniform mat4 uMVP;
+uniform int uClipCount;
+uniform vec4 uClips[4];
+out float gl_ClipDistance[4];
+void main() {
+    vec4 on = uMVP * vec4(pos, 1.0);
+    vec4 up = uMVP * vec4(pos + lift, 1.0);
+    float zOn = on.z / on.w, zUp = up.z / up.w;
+    bool nearer = zUp < zOn;
+    vec3 p = nearer ? pos + lift : pos;
+    gl_Position = nearer ? up : on;
+    gl_Position.z -= abs(zUp - zOn) * gl_Position.w;
+    for (int i = 0; i < uClipCount; ++i)
+        gl_ClipDistance[i] = dot(uClips[i], vec4(p, 1.0));
+}
+"""
+
 # A scan's points: colour rides on the vertex, the size is pixels, and a
 # selected cloud is tinted towards the selection colour on the card rather
 # than recoloured point by point on the CPU.
@@ -511,6 +544,7 @@ def _dashed_edge_segments(mesh, pattern, scale):
 # Two shapes cover everything drawn: bare positions, and the seven-float
 # vertex the shaded and wide-line shaders both read.
 _POINT_ATTRS = ((0, 3, 0, 0),)
+_ISO_ATTRS = ((0, 3, 24, 0), (1, 3, 24, 12))      # position, then lift
 _WIDE_ATTRS = ((0, 3, 28, 0), (1, 3, 28, 12), (2, 1, 28, 24))
 
 # What can share a draw call. A mesh past the triangle limit keeps its own,
@@ -1067,7 +1101,11 @@ class _MeshBuffers:
             pts = (np.ascontiguousarray(mesh.local_isos, np.float32)
                    if mesh.far
                    else rebased(mesh.local_isos, self.anchor)).reshape(-1, 3)
-            self.iso_vbo = self._upload(GL.GL_ARRAY_BUFFER, pts)
+            lift = (mesh.iso_lift if len(mesh.iso_lift) == len(mesh.local_isos)
+                    else np.zeros(mesh.local_isos.shape, np.float32))
+            both = np.hstack([pts, np.asarray(lift, np.float32).reshape(-1, 3)])
+            self.iso_vbo = self._upload(GL.GL_ARRAY_BUFFER,
+                                        np.ascontiguousarray(both))
             self.iso_count = len(pts)
 
     def _upload(self, target, data) -> int:
@@ -1137,7 +1175,7 @@ class _GpuObject:
                                                 ebo=buf.thick_ebo)
             self.thick_count = buf.thick_count
         if buf.iso_count:
-            self.iso_vao = self._vertex_array(buf.iso_vbo, _POINT_ATTRS)
+            self.iso_vao = self._vertex_array(buf.iso_vbo, _ISO_ATTRS)
             self.iso_count = buf.iso_count
         GL.glBindVertexArray(0)
 
@@ -1324,6 +1362,7 @@ class Viewport(QOpenGLWidget):
     textEditRequested = Signal(str)          # editable model text, by id
     paperTextEditRequested = Signal(str)     # editable paper note, by id
     _tessDone = Signal()                    # a background mesh finished
+    _refineDone = Signal(object)            # a finer mesh, see refine_view
 
     def __init__(self, scene, selection, config=None, parent=None):
         super().__init__(parent)
@@ -1331,6 +1370,7 @@ class Viewport(QOpenGLWidget):
         self.selection = selection
         self.config = config
         self.camera = Camera()
+        self._open_with_the_saved_lens()
         # The configured default, not a hardcoded one: a wireframe person
         # should not have to say so again every launch (GitHub #5). A value
         # the config carries but no mode matches means shaded, not a crash.
@@ -1409,6 +1449,11 @@ class Viewport(QOpenGLWidget):
         self.point_space = "model"
         self.last_click_px = None           # pixel of the last object click
         self.frame_aspect = None            # cinema frame guide (e.g. 2.39)
+        # Red/cyan anaglyph stereo in this pane (`stereo` command, #132).
+        # How far apart the eyes stand and how the colours are shared are
+        # the config's, for every pane; see stereo_settings.
+        self.stereo = False
+        self._anaglyph = None               # its GL half, made on first use
         self.grid_snap = bool(config.get("grid_snap")) if config else False
         self.grid_snap_step = (float(config.get("grid_snap_step",
                                                 default=1.0))
@@ -1451,6 +1496,11 @@ class Viewport(QOpenGLWidget):
         self._centre_cache: dict[str, np.ndarray] = {}
         self._tessDone.connect(self._on_tess_done,
                                Qt.ConnectionType.QueuedConnection)
+        # finer meshes for what this pane is zoomed in on; see refine_view
+        from .refine_view import PaneRefiner
+        self._refine = PaneRefiner(self)
+        self._refineDone.connect(self._refine.install,
+                                 Qt.ConnectionType.QueuedConnection)
         self._preview: _LineBatch | None = None
         self._preview_data = np.zeros((0, 3))
         self._ghost = None                     # DisplayMesh of pending result
@@ -1460,7 +1510,7 @@ class Viewport(QOpenGLWidget):
         self._marker_points: list = []
         self._last_mouse = None
         self._mesh_prog = self._line_prog = self._bg_prog = 0
-        self._thick_prog = 0
+        self._thick_prog = self._iso_prog = 0
         self._point_prog = 0
         self._count_prog = self._cap_prog = 0     # section caps
         self._cap_quad = None
@@ -1525,6 +1575,7 @@ class Viewport(QOpenGLWidget):
         self._grid = None
         self._mesh_prog = _compile(MESH_VERT, MESH_FRAG)
         self._line_prog = _compile(LINE_VERT, LINE_FRAG)
+        self._iso_prog = _compile(ISO_VERT, LINE_FRAG)
         self._thick_prog = _compile(THICK_VERT, LINE_FRAG)
         self._point_prog = _compile(POINT_VERT, POINT_FRAG)
         self._bg_prog = _compile(BG_VERT, BG_FRAG)
@@ -1546,6 +1597,7 @@ class Viewport(QOpenGLWidget):
                                  ctypes.c_void_p(12))
         GL.glBindVertexArray(0)
         self._image_textures = {}
+        self._anaglyph = None               # belonged to the last context
         quad = np.array([-1, -1, 1, -1, -1, 1, 1, 1], np.float32)
         self._bg_vao = GL.glGenVertexArrays(1)
         GL.glBindVertexArray(self._bg_vao)
@@ -1662,16 +1714,7 @@ class Viewport(QOpenGLWidget):
         GL.glClearColor(*theme.VIEWPORT_BG_BOTTOM, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
 
-        # gradient background
-        GL.glDisable(GL.GL_DEPTH_TEST)
-        self._use(self._bg_prog)
-        GL.glUniform3f(self._uloc(self._bg_prog, "uTop"),
-                       *theme.VIEWPORT_BG_TOP)
-        GL.glUniform3f(self._uloc(self._bg_prog, "uBottom"),
-                       *theme.VIEWPORT_BG_BOTTOM)
-        GL.glBindVertexArray(self._bg_vao)
-        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
-        GL.glEnable(GL.GL_DEPTH_TEST)
+        self._paint_background()
 
         w, h = self.width(), self.height()
 
@@ -1701,6 +1744,7 @@ class Viewport(QOpenGLWidget):
             return
 
         self._refresh_camera_bounds()
+        self._refine.frame(w, h)
         view = self.camera.view_matrix()
         mvp64 = self.camera.proj_matrix(w, h) @ view
         self._frame_anchor = view_anchor(self.camera.target)
@@ -1730,6 +1774,33 @@ class Viewport(QOpenGLWidget):
             self._draw_selection_box(w, h)
             return
 
+        if self.stereo:
+            self._paint_anaglyph(w, h, parallel)
+        else:
+            self._paint_model(view, mvp64, mvp, parallel)
+        self._draw_axis_triad(view, w, h)
+        self._draw_frame_guides(w, h)
+        self._draw_selection_box(w, h)
+        self._update_gumball_readout()
+        self._update_draw_readout()
+        self._paint_dots(w, h)
+
+    def _paint_background(self):
+        """The gradient behind everything."""
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        self._use(self._bg_prog)
+        GL.glUniform3f(self._uloc(self._bg_prog, "uTop"),
+                       *theme.VIEWPORT_BG_TOP)
+        GL.glUniform3f(self._uloc(self._bg_prog, "uBottom"),
+                       *theme.VIEWPORT_BG_BOTTOM)
+        GL.glBindVertexArray(self._bg_vao)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+
+    def _paint_model(self, view, mvp64, mvp, parallel):
+        """The model and everything that stands in it, for one camera."""
+        if parallel:
+            GL.glEnable(GL.GL_DEPTH_CLAMP)
         if self.grid_visible:
             self._draw_grid(mvp64)
         self._sync_gpu()
@@ -1746,12 +1817,95 @@ class Viewport(QOpenGLWidget):
         if parallel:
             GL.glDepthFunc(GL.GL_LESS)
             GL.glDisable(GL.GL_DEPTH_CLAMP)
-        self._draw_axis_triad(view, w, h)
-        self._draw_frame_guides(w, h)
-        self._draw_selection_box(w, h)
-        self._update_gumball_readout()
-        self._update_draw_readout()
-        self._paint_dots(w, h)
+
+    def _open_with_the_saved_lens(self):
+        """Take the lens and sensor `Camera` last set (#132).
+
+        The pane still opens showing as much as it always did: the lens is
+        a choice of perspective, and a longer one should not start the app
+        zoomed in. Values a hand-edited file spoiled are left out.
+        """
+        cfg = self.config
+        if not cfg:
+            return
+        sensor = cfg.get("display", "camera_sensor", default=None)
+        if not (isinstance(sensor, str) and sensor in SENSORS):
+            sensor = None
+        try:
+            lens = float(cfg.get("display", "camera_lens", default=None))
+        except (TypeError, ValueError):
+            lens = None
+        if lens is not None and not (math.isfinite(lens) and lens >= 1.0):
+            lens = None
+        if sensor is None and lens is None:
+            return
+        cam = self.camera
+        shown = cam.distance * math.tan(math.radians(cam.fov) / 2)
+        mm = cam.focal_length if lens is None else lens
+        if sensor is not None:
+            cam.sensor_name = sensor
+        cam.set_focal_length(mm)
+        cam.distance = shown / math.tan(math.radians(cam.fov) / 2)
+
+    def stereo_settings(self) -> tuple[float, str]:
+        """(eye separation in percent of the viewing distance, colours).
+
+        Read every frame from a file people can edit by hand, so what it
+        cannot use falls back rather than stop the pane drawing.
+        """
+        cfg = self.config
+        sep = (cfg.get("display", "stereo_separation",
+                       default=_stereo.DEFAULT_SEPARATION)
+               if cfg else _stereo.DEFAULT_SEPARATION)
+        mode = (cfg.get("display", "stereo_colours",
+                        default=_stereo.DEFAULT_MODE)
+                if cfg else _stereo.DEFAULT_MODE)
+        if mode not in _stereo.MODES:
+            mode = _stereo.DEFAULT_MODE
+        try:
+            sep = float(sep)
+        except (TypeError, ValueError):
+            sep = _stereo.DEFAULT_SEPARATION
+        if not math.isfinite(sep):
+            sep = _stereo.DEFAULT_SEPARATION
+        lo, hi = _stereo.SEPARATION_RANGE
+        return min(max(sep, lo), hi), mode
+
+    def _paint_anaglyph(self, w, h, parallel):
+        """The model once per eye, then the two laid over in red and cyan.
+
+        Only the model is drawn twice; the triad, the frame guides and the
+        selection box that follow sit on the screen, so they are drawn once
+        over the result.
+        """
+        if self._anaglyph is None:
+            self._anaglyph = _stereo.Anaglyph(_compile)
+        separation, mode = self.stereo_settings()
+        frame = self.defaultFramebufferObject()
+        _x, _y, pw, ph = (int(v) for v in GL.glGetIntegerv(GL.GL_VIEWPORT))
+        cam = self.camera
+        for eye, side in enumerate((-1, 1)):
+            if eye:
+                self._reset_gl_state()
+                GL.glEnable(GL.GL_BLEND)
+                GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+                GL.glEnable(GL.GL_DEPTH_TEST)
+                GL.glDisable(GL.GL_SCISSOR_TEST)    # clear the whole pane
+                GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+                self._paint_background()
+            with cam.as_eye(side, separation / 100.0):
+                view = cam.view_matrix()
+                mvp64 = cam.proj_matrix(w, h) @ view
+                self._paint_model(view, mvp64,
+                                  anchored(mvp64, self._frame_anchor),
+                                  parallel)
+            self._anaglyph.keep(eye, frame, pw, ph)
+        self._reset_gl_state()
+        GL.glViewport(0, 0, pw, ph)
+        self._anaglyph.compose(self._bg_vao, mode)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glEnable(GL.GL_DEPTH_TEST)
 
     def _paint_dots(self, w, h):
         """Annotation dots: screen-space label bubbles over their anchors."""
@@ -2087,6 +2241,16 @@ class Viewport(QOpenGLWidget):
         self._set_mvp(self._line_prog, mvp)
         self._set_color4(self._line_prog, color)
 
+    def _draw_isos(self, gpu, mvp, color):
+        """An object's isocurves, each point at the nearer of the surface
+        and the triangle under it (see ISO_VERT)."""
+        self._use(self._iso_prog)
+        self._set_mvp(self._iso_prog, mvp)
+        self._set_color4(self._iso_prog, color)
+        self._line_width(1.0)
+        GL.glBindVertexArray(gpu.iso_vao)
+        GL.glDrawArrays(GL.GL_LINES, 0, gpu.iso_count)
+
     def _reset_gl_state(self):
         """Forget what the context is believed to hold.
 
@@ -2362,9 +2526,11 @@ class Viewport(QOpenGLWidget):
         """Everything the reconcile below reads, so it can be skipped when
         none of it has moved. A temporary pick moves no scene revision.
         See `_sync_gpu`."""
+        # The finer meshes' epoch stays last: refine_view keys its own cache
+        # on the rest, and _sync_gpu reads the linetypes as key[2].
         return (self.scene.revision, self._tess_epoch,
                 self._layer_linetypes(), self._visible_layers(),
-                self.scene.showing_only)
+                self.scene.showing_only, self._refine.epoch)
 
     def _sync_gpu(self):
         """Reconcile the GPU cache against the scene: buffers for what is new,
@@ -2401,9 +2567,10 @@ class Viewport(QOpenGLWidget):
                     del self._gpu[obj.id]
                 continue
             self._tess_pending.pop(obj.id, None)
-            live_meshes.add(obj.mesh.uid)
+            mesh = self._refine.shown(obj)
+            live_meshes.add(mesh.uid)
             lt_name = self._effective_linetype(obj, layer_types)
-            if gpu is not None and (gpu.mesh_key != obj.mesh.uid
+            if gpu is not None and (gpu.mesh_key != mesh.uid
                                     or gpu.dash_key != lt_name):
                 gpu.release()
                 gpu = None
@@ -2411,9 +2578,9 @@ class Viewport(QOpenGLWidget):
             if gpu is None:
                 dash = ((_lt.pattern_for(lt_name), 1.0)
                         if lt_name != "Continuous" else None)
-                self._gpu[obj.id] = _GpuObject(obj.mesh, dash=dash,
+                self._gpu[obj.id] = _GpuObject(mesh, dash=dash,
                                                dash_key=lt_name)
-                self._warm_pick_index(obj.mesh)
+                self._warm_pick_index(mesh)
         for dead in set(self._gpu) - live:
             self._gpu[dead].release()
             del self._gpu[dead]
@@ -2691,7 +2858,7 @@ class Viewport(QOpenGLWidget):
         for i in range(len(clips)):
             GL.glEnable(GL.GL_CLIP_DISTANCE0 + i)
         for prog in (self._mesh_prog, self._line_prog, self._thick_prog,
-                     self._point_prog):
+                     self._point_prog, self._iso_prog):
             self._set_clip_uniforms(prog, clips)
         # What is see-through composits correctly drawn back-to-front, over
         # everything opaque: in a ghosted frame that is the lot, otherwise
@@ -2771,7 +2938,8 @@ class Viewport(QOpenGLWidget):
                 # anchored object needs them re-expressed around its
                 # anchor, and the next unanchored one needs them back.
                 for prog in (self._mesh_prog, self._line_prog,
-                             self._thick_prog, self._point_prog):
+                             self._thick_prog, self._point_prog,
+                             self._iso_prog):
                     self._set_clip_uniforms(prog, oclips)
                 clips_dirty = gpu.anchor is not None
             selected = self._looks_selected(obj.id)
@@ -2912,10 +3080,13 @@ class Viewport(QOpenGLWidget):
             rebuilding = self.selection.rebuilding == obj.id
             subs = self.selection.subobjects_of(obj.id, "edge") \
                 if self.selection.subobjects and not rebuilding else []
-            if subs and len(obj.mesh.edge_of_segment):
-                mask = np.isin(obj.mesh.edge_of_segment, subs)
+            fsubs = self.selection.subobjects_of(obj.id, "face") \
+                if self.selection.subobjects and not rebuilding else []
+            shown = self._refine.shown(obj) if subs or fsubs else None
+            if subs and len(shown.edge_of_segment):
+                mask = np.isin(shown.edge_of_segment, subs)
                 if mask.any():
-                    segs = uploadable(obj.mesh, obj.mesh.local_edges[mask],
+                    segs = uploadable(shown, shown.local_edges[mask],
                                       gpu.anchor)
                     # Gold over a dark halo, the control-point markers'
                     # trick, through the screen-space quad shader: a
@@ -2928,13 +3099,11 @@ class Viewport(QOpenGLWidget):
                         segs, omvp, (*theme.SELECTION_COLOR, 1.0),
                         EDGE_PICK_PX)
                     GL.glEnable(GL.GL_DEPTH_TEST)
-            fsubs = self.selection.subobjects_of(obj.id, "face") \
-                if self.selection.subobjects and not rebuilding else []
-            if fsubs and len(obj.mesh.face_of_triangle):
-                mask = np.isin(obj.mesh.face_of_triangle, fsubs)
+            if fsubs and len(shown.face_of_triangle):
+                mask = np.isin(shown.face_of_triangle, fsubs)
                 if mask.any():
-                    tris = obj.mesh.triangles[mask]
-                    pts = uploadable(obj.mesh, obj.mesh.local[tris.ravel()],
+                    tris = shown.triangles[mask]
+                    pts = uploadable(shown, shown.local[tris.ravel()],
                                      gpu.anchor)
                     self._preview.update(pts)
                     self._set_line_uniforms(omvp,
@@ -2943,7 +3112,8 @@ class Viewport(QOpenGLWidget):
                     GL.glDrawArrays(GL.GL_TRIANGLES, 0, len(pts))
             if obj.clip_plane is not None and clips:
                 for prog in (self._mesh_prog, self._line_prog,
-                             self._thick_prog, self._point_prog):
+                             self._thick_prog, self._point_prog,
+                             self._iso_prog):
                     self._set_clip_uniforms(prog, oclips)
             if gpu.iso_count and show_isos:
                 if selected:
@@ -2953,10 +3123,7 @@ class Viewport(QOpenGLWidget):
                 else:
                     iso_color = (color[0] * 0.30, color[1] * 0.30,
                                  color[2] * 0.30, 0.8)
-                self._set_line_uniforms(omvp, iso_color)
-                self._line_width(1.0)
-                GL.glBindVertexArray(gpu.iso_vao)
-                GL.glDrawArrays(GL.GL_LINES, 0, gpu.iso_count)
+                self._draw_isos(gpu, omvp, iso_color)
             if len(obj.mesh.points) and not obj.annotation:
                 self._draw_point_markers(omvp, obj.mesh.points,
                                          (*line_color, 1.0), selected,
@@ -3031,7 +3198,8 @@ class Viewport(QOpenGLWidget):
         key = tuple(gpu.mesh_key for _obj, gpu in run)
         batch = self._batches.get(key)
         if batch is None:
-            batch = _Batch([obj.mesh for obj, _gpu in run], key)
+            batch = _Batch([self._refine.shown(obj) for obj, _gpu in run],
+                           key)
             self._batches[key] = batch
             built.append(key)
         batch.look = look
@@ -3108,10 +3276,7 @@ class Viewport(QOpenGLWidget):
         if gpu.line_count and (show_edges or not gpu.tri_count):
             self._draw_edges(gpu, mvp, edge, width)
         if gpu.iso_count and show_isos:
-            self._set_line_uniforms(mvp, iso)
-            self._line_width(1.0)
-            GL.glBindVertexArray(gpu.iso_vao)
-            GL.glDrawArrays(GL.GL_LINES, 0, gpu.iso_count)
+            self._draw_isos(gpu, mvp, iso)
 
     def _draw_section_caps(self, mvp, view, clips, objects, locked_layers,
                            mode):
@@ -3338,7 +3503,7 @@ class Viewport(QOpenGLWidget):
         for i in range(len(clips)):
             GL.glDisable(GL.GL_CLIP_DISTANCE0 + i)
         for prog in (self._mesh_prog, self._line_prog, self._thick_prog,
-                     self._point_prog):
+                     self._point_prog, self._iso_prog):
             self._set_clip_uniforms(prog, [])
 
     # ------------------------------------------------------------ point clouds
@@ -5057,7 +5222,7 @@ class Viewport(QOpenGLWidget):
                       and self.selection.filter_allows(obj.kind)]
         for obj in self._pick_candidates(selectable, px - r, py - r,
                                          px + r, py + r, w, h):
-            mesh = obj.mesh
+            mesh = self._refine.shown(obj)
             depth = np.inf
             hit = False
             if mesh.is_cloud:
@@ -5194,7 +5359,7 @@ class Viewport(QOpenGLWidget):
         # is not known until all the objects have been looked at.
         found = []
         for obj in near_cursor:
-            mesh = obj.mesh
+            mesh = self._refine.shown(obj)
             if not len(mesh.local_edges):
                 continue
             segs, sub = self._near_segments(mesh, px - r, py - r,
@@ -5238,7 +5403,7 @@ class Viewport(QOpenGLWidget):
         best_t = np.inf
         if self._pick_mode() != "wireframe":
             for obj in near_cursor:         # same rect, already narrowed
-                mesh = obj.mesh
+                mesh = self._refine.shown(obj)
                 if not mesh.has_faces or not len(mesh.face_of_triangle):
                     continue
                 tris, sub = self._near_triangles(mesh, px - r, py - r,
@@ -6396,7 +6561,24 @@ class Viewport(QOpenGLWidget):
                 and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab)):
             self.tabPressed.emit()
             return True
+        # A live drag answers its own keys ahead of any shortcut bound to
+        # them, or Backspace, there to take back a typed digit, would
+        # delete what is being dragged (#211).
+        if (ev.type() == ev.Type.ShortcutOverride
+                and self._drag_answers_key(ev)):
+            ev.accept()
+            return True
         return super().event(ev)
+
+    def _drag_answers_key(self, ev) -> bool:
+        gb = self._live_gumball()
+        if gb.drag is None:
+            return False
+        if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter,
+                        Qt.Key.Key_Escape, Qt.Key.Key_Backspace):
+            return True
+        return bool(ev.text()) and ev.text() in "0123456789.-" \
+            and gb.accepts_typing()
 
     def keyPressEvent(self, ev):
         # while a gumball drag is live, type an exact distance/angle/factor
@@ -6412,9 +6594,11 @@ class Viewport(QOpenGLWidget):
                 self.update()
                 return
             elif key == Qt.Key.Key_Backspace:
+                # Mid-drag it only ever edits the typed value: passed on,
+                # the window would take it for Delete.
                 if gb.type_char("back"):
                     self.update()
-                    return
+                return
             elif ev.text() in "0123456789.-" and ev.text() \
                     and gb.accepts_typing():
                 gb.type_char(ev.text())
