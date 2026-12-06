@@ -1,0 +1,27 @@
+name: Blend tangent probe
+on:
+  push:
+    branches: [blend-tangent-probe]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: System libraries for Qt/OpenGL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-shape0 \
+            libxcb-render-util0 libxcb-xinerama0 libxcb-cursor0 \
+            libfontconfig1 libdbus-1-3
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --extra dev --python 3.12
+      - name: New and neighbouring tests
+        env: {QT_QPA_PLATFORM: offscreen}
+        run: uv run pytest -q -p no:cacheprovider -rf tests/test_moving_a_blend_point_shows_its_tangent_line.py tests/test_the_gumball_takes_hold_of_a_control_point.py tests/test_control_points_on_a_polyline.py tests/test_control_points_you_can_see_and_box_select.py tests/test_control_points_in_every_pane_and_in_commands.py
+      - name: Full suite
+        env: {QT_QPA_PLATFORM: offscreen}
+        run: uv run pytest tests/ -q -n auto --ignore=tests/e2e_dod.py -p no:cacheprovider -rf 2>&1 | tail -25
