@@ -1,0 +1,34 @@
+# Probe only, never part of a pull request: the full suite on OCP 8.0.1.
+name: OCP 8 probe
+on:
+  push:
+    branches: [ocp8-probe]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: System libraries for Qt/OpenGL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-shape0 \
+            libxcb-render-util0 libxcb-xinerama0 libxcb-cursor0 \
+            libfontconfig1 libdbus-1-3
+      - uses: astral-sh/setup-uv@v5
+      - name: Install with OCP 8
+        run: |
+          uv lock --upgrade-package cadquery-ocp
+          uv sync --extra dev --python 3.12
+          uv run python -c "import OCP; from OCP.Standard import Standard_Version; print('OCCT', Standard_Version.String_s() if hasattr(Standard_Version,'String_s') else '?')" || true
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          uv run pytest tests/ -q -n auto --ignore=tests/e2e_dod.py -p no:cacheprovider -rf 2>&1 | tee pytest.txt || true
+          echo "=== error kinds"
+          grep -oE "(AttributeError|ImportError|TypeError|NameError): [^\n]{0,120}" pytest.txt | sort | uniq -c | sort -rn | head -40
