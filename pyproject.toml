@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Chisomo Banzi" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     # OCP 8 removed compatibility names used throughout the modelling kernel.
     "cadquery-ocp==8.0.1.1.0",
