@@ -25,10 +25,30 @@ jobs:
           uv lock --upgrade-package cadquery-ocp
           uv sync --extra dev --python 3.12
           uv run python -c "import OCP; from OCP.Standard import Standard_Version; print('OCCT', Standard_Version.String_s() if hasattr(Standard_Version,'String_s') else '?')" || true
-      - name: Tests
-        env:
-          QT_QPA_PLATFORM: offscreen
+      - name: OCP names Serpentine uses that OCP 8 lacks
+        run: uv run python .github/probe/ocp_names.py
+
+  occt-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stock OCCT 8.0.1 and Mitcad's patches
         run: |
-          uv run pytest tests/ -q -n auto --ignore=tests/e2e_dod.py -p no:cacheprovider -rf 2>&1 | tee pytest.txt || true
-          echo "=== error kinds"
-          grep -oE "(AttributeError|ImportError|TypeError|NameError): [^\n]{0,120}" pytest.txt | sort | uniq -c | sort -rn | head -40
+          git clone -q --depth 1 --branch V8_0_1 https://github.com/Open-Cascade-SAS/OCCT.git occt
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/mitcad/Mitcad.git mitcad
+          (cd mitcad && git sparse-checkout set third_party/vcpkg-ports/opencascade)
+          P=$PWD/mitcad/third_party/vcpkg-ports/opencascade
+          cd occt
+          echo "=== 2228 alone"
+          git apply --check "$P"/2228-*.patch && echo "applies" || echo "does not apply"
+          echo "=== Mitcad's full series in portfile order"
+          order=$(grep -oE "[0-9]{4}-[^ ]+\.patch" "$P/portfile.cmake")
+          n=0; bad=0
+          for f in $order; do
+            n=$((n+1))
+            if git apply --whitespace=nowarn "$P/$f" 2>/dev/null; then :; else bad=$((bad+1)); echo "FAILS: $f"; fi
+            [ "$f" = "$(ls "$P" | grep '^2228-')" ] && echo "(2228 reached after $n patches, $bad failed so far)"
+          done
+          echo "applied $((n-bad)) of $n"
+          echo "=== size of the series"
+          git diff --shortstat
+          git diff --stat | grep -oE "src/[A-Za-z]+/[A-Za-z0-9_]+" | sort | uniq -c | sort -rn | head -15
